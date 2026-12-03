@@ -22,6 +22,8 @@ import {
   ChevronDown,
   ChevronUp,
   X,
+  Terminal,
+  Palette,
 } from 'lucide-react';
 import { GameArt } from '../../Art.jsx';
 import {
@@ -38,6 +40,7 @@ import {
   validateCustomQuestionCount,
   validateGameConfig,
   mapConfigToBackend,
+  GAME_THEMES,
 } from './gameConfig.js';
 
 /**
@@ -121,6 +124,9 @@ export function GamesSetup({ busy, createGame, joinGame, challengeFriend = null,
 
   // Selected CEFR item for summary & display
   const currentCefr = CEFR_LEVELS.find(l => l.id === config.cefrLevel) || CEFR_LEVELS[3];
+
+  // Selected game theme (Friends Mode only; Solo always uses the default theme)
+  const currentTheme = GAME_THEMES.find(t => t.id === config.theme) || GAME_THEMES[0];
 
   // Effective topic label
   const effectiveTopicLabel = config.topicType === 'custom'
@@ -662,6 +668,65 @@ export function GamesSetup({ busy, createGame, joinGame, challengeFriend = null,
               </div>
 
               {/* --------------------------------------------------
+                  STEP 6: GAME THEME (Friends Mode only)
+                 -------------------------------------------------- */}
+              {config.mode === 'friends' && (
+                <div className={`accordion-step-card ${openStep === 'theme' ? 'is-open' : ''}`}>
+                  <button
+                    type="button"
+                    className="accordion-header-btn"
+                    onClick={() => toggleStep('theme')}
+                    aria-expanded={openStep === 'theme'}
+                  >
+                    <div className="accordion-header-left">
+                      <span className="accordion-step-badge">6</span>
+                      <span className="accordion-step-title">Game Theme</span>
+                      <span className="accordion-active-pill theme">
+                        <Palette size={13} /> {currentTheme.label}
+                      </span>
+                    </div>
+                    <div className="accordion-chevron">
+                      {openStep === 'theme' ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+                    </div>
+                  </button>
+                  {openStep === 'theme' && (
+                    <div className="accordion-body-content">
+                      <p className="section-subtext">
+                        Default keeps the classic points race. Hacker swaps points for credits, mystery boxes and password hacks.
+                      </p>
+                      <div className="theme-options-grid" role="radiogroup" aria-label="Game Theme">
+                        {GAME_THEMES.map(themeOption => {
+                          const isSelected = config.theme === themeOption.id;
+                          const Icon = themeOption.id === 'hacker' ? Terminal : Sparkles;
+                          return (
+                            <button
+                              type="button"
+                              key={themeOption.id}
+                              role="radio"
+                              data-theme={themeOption.id}
+                              aria-checked={isSelected}
+                              onClick={() => updateField('theme', themeOption.id)}
+                              className={`theme-card ${isSelected ? 'selected' : ''} ${themeOption.id === 'hacker' ? 'is-hacker' : ''}`}
+                            >
+                              <div className="theme-card-top">
+                                <span className="theme-card-icon"><Icon size={16} /></span>
+                                <span className="theme-card-label">{themeOption.label}</span>
+                                <i className="theme-check" aria-hidden="true">
+                                  {isSelected && <Check size={12} />}
+                                </i>
+                              </div>
+                              <b className="theme-card-tagline">{themeOption.tagline}</b>
+                              <p className="theme-card-desc">{themeOption.description}</p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* --------------------------------------------------
                   HOST PARTICIPATION PREFERENCE
                   (Shown only when Friends mode is selected)
                  -------------------------------------------------- */}
@@ -729,6 +794,11 @@ export function GamesSetup({ busy, createGame, joinGame, challengeFriend = null,
                   <span className="summary-chip questions">
                     <ListChecks size={13} /> {effectiveQuestionCount} Qs
                   </span>
+                  {config.mode === 'friends' && (
+                    <span className="summary-chip theme">
+                      <Palette size={13} /> {currentTheme.label} theme
+                    </span>
+                  )}
                   {config.mode === 'friends' && (
                     <span className="summary-chip role">
                       {config.hostRole === 'player' ? <Gamepad2 size={13} /> : <Eye size={13} />}

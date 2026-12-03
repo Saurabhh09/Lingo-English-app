@@ -14,7 +14,7 @@ import {
   AppleIllustration, CupIllustration, DogIllustration, CatIllustration
 } from './Art.jsx';
 import { lessons } from '../content.js';
-import { getCheckpointUnitLessons, getPrecedingCheckpointForLesson, getNextPathItem } from './curriculumData.js';
+import { getCheckpointUnitLessons, getPrecedingCheckpointForLesson, getNextPathItem, getNextIncompletePathItem, getPathContextForItem } from './curriculumData.js';
 import './style.css';
 import './components/Learn/learn.css';
 import './components/Games/games.css';
@@ -115,6 +115,8 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [fatal, setFatal] = useState('');
   const [game, setGame] = useState(null);
+  const [gameActionError, setGameActionError] = useState(null);
+  const lastGameActionRef = useRef(null);
   const [wordIndex, setWordIndex] = useState(0);
   const [loading, setLoading] = useState(true);
   const [selectedAvatar, setSelectedAvatar] = useState(() => safeGetStorage('lingo-avatar', '🌱'));
@@ -336,6 +338,8 @@ function App() {
 
   function handleJoinGameFromInvite(joinedGame, meta = {}) {
     if (!joinedGame?.code) return;
+    setGameActionError(null);
+    lastGameActionRef.current = null;
     setGame(joinedGame);
     safeSetStorage('lingo-game', joinedGame.code);
     setModal(null);
@@ -894,7 +898,27 @@ function App() {
     });
   }
 
-  const activeLesson = lessons.find(l => !progress?.completed.includes(l.id)) || lessons[0];
+  const nextPathItem = getNextIncompletePathItem(progress?.completed || [], progress?.checkpoints || []);
+  const activeLesson = nextPathItem
+    ? (nextPathItem.isCheckpoint
+      ? nextPathItem
+      : (lessons.find(l => l.id === (nextPathItem.realLessonId || nextPathItem.id)) || nextPathItem))
+    : (lessons[0] || null);
+  const activeRealLessonId = activeLesson && !activeLesson.isCheckpoint
+    ? (activeLesson.realLessonId || activeLesson.id)
+    : null;
+  const activeLessonNumber = activeRealLessonId
+    ? lessons.findIndex(l => l.id === activeRealLessonId) + 1
+    : 0;
+  const continueLabel = activeLesson?.isCheckpoint
+    ? 'Start final assessment'
+    : `Continue Lesson ${activeLessonNumber || ((progress?.completed || []).length + 1)}`;
+  const activePathContext = activeLesson
+    ? getPathContextForItem(activeRealLessonId || activeLesson.id)
+    : null;
+  const continueTag = activePathContext?.section?.sectionNumber
+    ? `SECTION ${activePathContext.section.sectionNumber}`
+    : 'CONTINUE';
 
   function openLesson(l) {
     if (!l) return;
@@ -920,7 +944,17 @@ function App() {
     const prevCheckpoint = getPrecedingCheckpointForLesson(l.id);
     const doneCheckpoints = progress?.checkpoints || [];
     if (prevCheckpoint && !doneCheckpoints.includes(prevCheckpoint.id) && !progress.completed.includes(prevCheckpoint.id) && !progress.completed.includes(l.id)) {
-      notify(`Complete ${prevCheckpoint.title} to unlock this lesson.`);
+      const cpInfo = getCheckpointUnitLessons(prevCheckpoint.id);
+      const cpPrereqs = cpInfo?.precedingRealIds || [];
+      if (!cpPrereqs.every(id => progress.completed.includes(id))) {
+        notify(`Complete all lessons in ${cpInfo?.unit?.title || 'this unit'} to unlock ${prevCheckpoint.title}.`);
+        return;
+      }
+      notify(`Finish ${prevCheckpoint.title} to unlock this lesson.`);
+      setConfirmLeaveLesson(false);
+      setModal(null);
+      setActiveLessonPage(prevCheckpoint);
+      window.scrollTo?.(0, 0);
       return;
     }
     setConfirmLeaveLesson(false);
@@ -997,24 +1031,45 @@ function App() {
   }
 
   async function gameAction(action, body = {}) {
-    if (busy && action === 'leave') return;
+    if (busy && action === 'leave') return null;
+    if (action !== 'leave') {
+      lastGameActionRef.current = { action, body };
+    }
+    setGameActionError(null);
     setBusy(true);
     try {
       const endpoint = game.mode === 'solo' ? '/games/solo/' + action : '/games/' + game.code + '/' + action;
       const g = await api(endpoint, body);
       if (action === 'leave') {
+        lastGameActionRef.current = null;
+        setGameActionError(null);
         setGame(null);
         safeRemoveStorage(game.mode === 'solo' ? 'lingo-solo' : 'lingo-game');
-      } else setGame(g);
+      } else {
+        setGame(g);
+      }
+      return g;
     } catch (e) {
       if (action === 'leave') {
+        lastGameActionRef.current = null;
+        setGameActionError(null);
         setGame(null);
         safeRemoveStorage(game.mode === 'solo' ? 'lingo-solo' : 'lingo-game');
+      } else {
+        const message = e?.message || 'Unable to complete action. Please try again.';
+        setGameActionError({ action, message, at: Date.now() });
+        notify(message);
       }
-      notify(e.message);
+      return null;
     } finally {
       setBusy(false);
     }
+  }
+
+  function retryGameAction() {
+    const last = lastGameActionRef.current;
+    if (!last || !game) return null;
+    return gameAction(last.action, last.body);
   }
 
   async function copyCode() {
@@ -1349,11 +1404,12 @@ function App() {
     );
   }
 
-  const isWebFocusMode = !isNative && Boolean(page === 'games' && game);
+  const isNonDefaultThemeRoom = Boolean(page === 'games' && game && game.theme && game.theme !== 'default');
+  const isWebFocusMode = (!isNative && Boolean(page === 'games' && game)) || isNonDefaultThemeRoom;
 
   return (
     <div className={isWebFocusMode ? 'app-shell web-focus-mode' : 'app-shell'}>
-      {!isNative && (
+      {!isNative && !isNonDefaultThemeRoom && (
         <WebSidebar
           page={page}
           navigate={navigate}
@@ -1365,7 +1421,7 @@ function App() {
       )}
       <div className="workspace">
         {/* Topbar: Scoped to Home on native mobile, persistent across all tabs on web */}
-        {(page === 'home' || !isNative) && (
+        {!isNonDefaultThemeRoom && (page === 'home' || !isNative) && (
           <header className="topbar">
             <div className="mobile-brand-mark">
               <Mascot pose="walk" size={32} className="topbar-mascot" />
@@ -1533,11 +1589,11 @@ function App() {
                     </div>
                     <div className="continue-learning-card">
                       <div className="continue-card-body">
-                        <span className="continue-tag-badge">SECTION 01</span>
-                        <h4 className="continue-card-title">{activeLesson.title || 'The Little Foundations'}</h4>
-                        <p className="continue-card-subtitle">{activeLesson.subtitle || 'Greetings, introduce yourself and simple sentences.'}</p>
+                        <span className="continue-tag-badge">{continueTag}</span>
+                        <h4 className="continue-card-title">{activeLesson?.title || 'The Little Foundations'}</h4>
+                        <p className="continue-card-subtitle">{activeLesson?.subtitle || 'Greetings, introduce yourself and simple sentences.'}</p>
                         <button className="continue-btn" onClick={() => openLesson(activeLesson)}>
-                          <span>Continue Lesson {progress.completed.length + 1}</span>
+                          <span>{continueLabel}</span>
                           <ArrowRight size={16} />
                         </button>
                       </div>
@@ -1695,6 +1751,9 @@ function App() {
                     user={user}
                     busy={busy}
                     action={gameAction}
+                    actionError={gameActionError}
+                    onRetryAction={retryGameAction}
+                    onClearActionError={() => setGameActionError(null)}
                     copyCode={copyCode}
                     api={api}
                     notify={notify}

@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useCallback } from 'react';
-import { CEFR_LEVELS, realLessons, getLevelLessons, getSectionLessons, calculateLevelProgress, getPrecedingCheckpointForLesson } from '../../curriculumData.js';
+import { CEFR_LEVELS, realLessons, getLevelLessons, getSectionLessons, getPrecedingCheckpointForLesson, getLevelForPathItem, isLevelMastered } from '../../curriculumData.js';
 import { REWARD_BY_CEFR_ID } from '../../../server/rewardDefinitions.mjs';
 import { ContinueLearningBanner } from './ContinueLearningBanner.jsx';
 import { CEFRLevelCard } from './CEFRLevelCard.jsx';
@@ -21,6 +21,8 @@ export function Learn({ progress, openLesson, activeLesson, onOpenProgressModal,
   // Find which CEFR level the user is currently working on
   const currentLevelId = useMemo(() => {
     if (!activeLesson) return 'pre-a1';
+    const levelForItem = getLevelForPathItem(activeLesson.realLessonId || activeLesson.id);
+    if (levelForItem) return levelForItem.id;
     for (const lvl of CEFR_LEVELS) {
       const allLessons = getLevelLessons(lvl);
       if (allLessons.some(l => (l.realLessonId || l.id) === activeLesson.id)) {
@@ -56,6 +58,10 @@ export function Learn({ progress, openLesson, activeLesson, onOpenProgressModal,
 
   // Handler for "Continue English journey" banner click
   const handleStartNextLesson = useCallback(() => {
+    if (activeLesson?.isCheckpoint) {
+      if (openLesson) openLesson(activeLesson);
+      return;
+    }
     if (activeLesson) {
       const pendingCheckpoint = getPrecedingCheckpointForLesson(activeLesson.id);
       if (pendingCheckpoint && !userCheckpoints.includes(pendingCheckpoint.id) && !userCompleted.includes(pendingCheckpoint.id) && openLesson) {
@@ -117,8 +123,7 @@ export function Learn({ progress, openLesson, activeLesson, onOpenProgressModal,
         {CEFR_LEVELS.map((level, lvlIdx) => {
           const isExpanded = expandedLevelIds.includes(level.id);
           const isCurrent = level.id === currentLevelId;
-          const levelStats = calculateLevelProgress(level, userCompleted);
-          const isLevelMastered = levelStats.status === 'completed';
+          const levelMastered = isLevelMastered(level, userCompleted, userCheckpoints);
 
           return (
             <div
@@ -131,6 +136,7 @@ export function Learn({ progress, openLesson, activeLesson, onOpenProgressModal,
                 isExpanded={isExpanded}
                 onToggleExpand={() => handleToggleLevel(level.id)}
                 userCompleted={userCompleted}
+                userCheckpoints={userCheckpoints}
                 isCurrentLevel={isCurrent}
               />
 
@@ -176,7 +182,7 @@ export function Learn({ progress, openLesson, activeLesson, onOpenProgressModal,
                     const levelReward = REWARD_BY_CEFR_ID.get(level.id) || null;
                     const levelRewardStatus = levelReward
                       ? (claimingRewardId === levelReward.id ? 'opening' : (userRewards?.[levelReward.id]?.status || 'locked'))
-                      : (isLevelMastered ? 'available' : 'locked');
+                      : (levelMastered ? 'available' : 'locked');
                     const pct = levelSections.length ? Math.round((completedSections / levelSections.length) * 100) : 0;
 
                     return (

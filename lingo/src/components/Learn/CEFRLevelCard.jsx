@@ -1,6 +1,6 @@
 import React from 'react';
 import { ChevronDown, ChevronUp, Check, Lock, GraduationCap, Compass, Globe, Trophy, Rocket, Crown } from 'lucide-react';
-import { getLevelLessons } from '../../curriculumData.js';
+import { getLevelLessons, isLevelMastered } from '../../curriculumData.js';
 
 // Level Theme Config (Icons, colors, badges matching screenshot)
 export const LEVEL_THEME_MAP = {
@@ -46,6 +46,7 @@ export function CEFRLevelCard({
   isExpanded,
   onToggleExpand,
   userCompleted = [],
+  userCheckpoints = [],
   isCurrentLevel = false
 }) {
   const theme = LEVEL_THEME_MAP[level.id] || LEVEL_THEME_MAP['pre-a1'];
@@ -53,7 +54,9 @@ export function CEFRLevelCard({
   const totalLessons = allLessons.length;
   const completedLessons = allLessons.filter(l => userCompleted.includes(l.realLessonId || l.id)).length;
   const totalUnits = (level.sections || []).reduce((acc, s) => acc + (s.units?.length || 0), 0);
-  const isCompleted = completedLessons >= totalLessons && totalLessons > 0;
+  const lessonsComplete = completedLessons >= totalLessons && totalLessons > 0;
+  const isCompleted = lessonsComplete && isLevelMastered(level, userCompleted, userCheckpoints);
+  const isAssessmentPending = lessonsComplete && !isCompleted;
 
   return (
     <div className={`cefr-level-card ${isExpanded ? 'is-expanded' : ''} ${isCompleted ? 'is-level-completed' : ''} ${isCurrentLevel ? 'is-active-level' : ''}`}>
@@ -78,6 +81,11 @@ export function CEFRLevelCard({
             {isCompleted && (
               <span className="level-completed-check">
                 <Check size={12} /> Mastered
+              </span>
+            )}
+            {isAssessmentPending && (
+              <span className="level-assessment-pending">
+                <Lock size={11} /> Final assessment pending
               </span>
             )}
           </div>

@@ -11,6 +11,28 @@ import { getCheckpointUnitLessons } from './src/curriculumData.js';
 import { validateCurriculumCatalog } from './server/curriculumValidator.mjs';
 import { requireAdmin } from './server/adminAuth.mjs';
 import { getPublicPracticeCatalog, getListeningSolutionKeys, LISTENING_MODULES, SPEAKING_PROMPTS, PRONUNCIATION_ITEMS, CONVERSATION_SCENARIOS } from './server/practiceCatalog.mjs';
+import {
+  THEME_DEFAULT,
+  THEME_HACKER,
+  normalizeTheme,
+  generateBoxes,
+  applyCreditOutcome,
+  generatePasswordChoices,
+  hashPassword,
+  buildHackOptions,
+  pickHackTarget,
+  recordTargetHistory,
+  generateDefenseChallenge,
+  checkDefenseAnswer,
+  TARGET_INTRUSION_MS,
+  settleHacks,
+  settleAllHacksForFinish,
+  buildHackerLeaderboard,
+  newHackId,
+  transactionId,
+  createBalancedPositionBag,
+  shuffleHackerQuestion
+} from './server/hackerEngine.mjs';
 import { evaluatePronunciation } from './server/pronunciationEvaluator.mjs';
 import { generateQuestionSet, generateCuratedFallbackQuestions, validateQuestionConfig, setQuestionGeneratorMock, clearQuestionGeneratorMock, hasQuestionGeneratorMock } from './server/questionGenerator.mjs';
 import { getAIStatus, sendAIConversationTurn, generateGuidedFallbackResponse, setAIProviderMock, clearAIProviderMock, hasAIProviderMock } from './server/aiProvider.mjs';
@@ -435,8 +457,24 @@ if (!process.env.VERCEL) {
   }, 300000).unref();
 }
 let testClockOffset = 0;
+// Test-only hook: forces the next set of hacker mystery boxes so the reward and
+// hacking paths can be asserted deterministically. Never read in production.
+let forcedHackerBoxes = null;
 const now = () => Date.now() + (process.env.NODE_ENV !== 'production' ? testClockOffset : 0);
 if (process.env.NODE_ENV !== 'production') {
+  app.post('/api/test/hacker/force-boxes', (req, res) => {
+    const boxes = Array.isArray(req.body?.boxes) ? req.body.boxes : null;
+    forcedHackerBoxes = boxes
+      ? boxes.map(b => {
+        if (b?.kind === 'hack') return { kind: 'hack' };
+        if (b?.kind === 'nothing') return { kind: 'nothing', base: 0, multiplier: 0, credits: 0 };
+        const base = Number(b?.base) || 10;
+        const multiplier = Math.min(4, Math.max(1, Number(b?.multiplier) || 1));
+        return { kind: 'credits', base, multiplier, credits: base * multiplier };
+      })
+      : null;
+    res.json({ boxes: forcedHackerBoxes });
+  });
   app.post('/api/test/advance-clock', (req, res) => {
     const ms = Number(req.body.ms) || 0;
     testClockOffset += ms;
@@ -1306,17 +1344,292 @@ function calculatePlayerStats(questions = [], answered = {}, answerDetails = {},
 const MAX_ACTIVE_PLAYERS = 100;
 const MAX_SPECTATORS = 20;
 
+/* --------------------------------------------------------------------------
+   HACKER THEME HELPERS
+   Theme-specific state lives inside the existing room JSON payload. Nothing
+   here runs for Default Mode rooms, so default gameplay is untouched.
+   -------------------------------------------------------------------------- */
+function isHackerRoom(g) {
+  return g?.theme === THEME_HACKER;
+}
+
+/** Room-scoped avatars a Hacker player may pick (never touches the account). */
+const HACKER_IDENTITIES = ['🐯', '🦊', '🐺', '🦁', '🐼', '🐨', '🐵', '🦉', '🐸', '🐙', '🦖', '🐳', '🦄', '🐝', '🐧', '🦇'];
+function hackerIdentityName(m) {
+  const raw = m?.hackerIdentity?.name;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length < 2 || trimmed.length > 20) return null;
+  return trimmed;
+}
+function hackerIdentityAvatar(m) {
+  const raw = m?.hackerIdentity?.avatar;
+  return HACKER_IDENTITIES.includes(raw) ? raw : null;
+}
+
+function createHackerBoxes() {
+  if (process.env.NODE_ENV !== 'production' && Array.isArray(forcedHackerBoxes)) {
+    const boxes = forcedHackerBoxes.map(box => ({ ...box }));
+    forcedHackerBoxes = null;
+    return boxes;
+  }
+  return generateBoxes();
+}
+
+function initHackerMember(m) {
+  m.credits = 0;
+  m.score = 0;
+  m.hackerStats = { correct: 0, incorrect: 0, answered: 0 };
+  m.hacks = { attempted: 0, succeeded: 0, failed: 0 };
+  m.defense = { successes: 0, failures: 0 };
+  m.hackerBoxes = null;
+  m.passwordSelected = false;
+  m.hackerIdentity = { name: null, avatar: null };
+  if (!m.secret) {
+    m.secret = { choices: generatePasswordChoices(), selected: null, salt: null, hash: null };
+  }
+}
+
+function hasSelectedPassword(m) {
+  return m?.secret?.selected !== null && m?.secret?.selected !== undefined;
+}
+
+function repairHackerMember(m) {
+  if (!m) return;
+  if (!m.secret) {
+    m.secret = { choices: generatePasswordChoices(), selected: null, salt: null, hash: null };
+  }
+  if (!Number.isFinite(m.credits)) m.credits = 0;
+  if (!Number.isFinite(m.score)) m.score = Math.max(0, Math.floor(Number(m.credits) || 0));
+  if (!m.hackerStats) m.hackerStats = { correct: 0, incorrect: 0, answered: 0 };
+  if (!m.hacks) m.hacks = { attempted: 0, succeeded: 0, failed: 0 };
+  if (!m.defense) m.defense = { successes: 0, failures: 0 };
+  if (!m.hackerIdentity) m.hackerIdentity = { name: null, avatar: null };
+  m.passwordSelected = hasSelectedPassword(m);
+}
+
+/**
+ * Shared room membership initializer used by both code-join and invite-accept.
+ * Guarantees Hacker rooms receive full member initialization (passphrase,
+ * identity, credits, stats) regardless of entry path.
+ */
+function joinMemberToRoom(g, user, joinRole = 'player') {
+  const role = joinRole === 'spectator' ? 'spectator' : 'player';
+  if (!g.members[user.username]) {
+    const activeCount = Object.values(g.members).filter(m => m.role !== 'spectator').length;
+    const spectatorCount = Object.values(g.members).filter(m => m.role === 'spectator').length;
+    if (role === 'spectator') {
+      if (spectatorCount >= MAX_SPECTATORS) {
+        fail(`This room has reached maximum spectator capacity (${MAX_SPECTATORS} spectators).`, 400);
+      }
+    } else if (activeCount >= MAX_ACTIVE_PLAYERS) {
+      fail(`This room is full (${MAX_ACTIVE_PLAYERS} active players).`, 400);
+    }
+
+    const newMem = member(user, role);
+    if (isHackerRoom(g) && role !== 'spectator') {
+      initHackerMember(newMem);
+    }
+    if (g.isCustomTopic && role !== 'spectator') {
+      let guestOrder = generateShuffledOrder(g.questions.length);
+      const existingHost = Object.values(g.members).find(m => m.role !== 'spectator' && m.questionOrder);
+      if (g.questions.length > 1 && existingHost?.questionOrder && guestOrder[0] === existingHost.questionOrder[0]) {
+        [guestOrder[0], guestOrder[1]] = [guestOrder[1], guestOrder[0]];
+      }
+      newMem.questionOrder = guestOrder;
+    }
+    g.members[user.username] = newMem;
+    return { joined: true, member: newMem };
+  }
+
+  if (isHackerRoom(g) && (g.members[user.username].role || 'player') !== 'spectator') {
+    repairHackerMember(g.members[user.username]);
+  }
+  return { joined: false, member: g.members[user.username] };
+}
+
+function makeSeededRng(seedStr) {
+  const digest = createHash('sha256').update(String(seedStr)).digest();
+  let state = digest.readUInt32BE(0) || 1337;
+  return max => {
+    if (!Number.isInteger(max) || max <= 0) return 0;
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state % max;
+  };
+}
+
+/** Ensures each Hacker player sees a balanced A/B/C/D option order at cursor, deterministically across stateless requests. */
+function getHackerShuffledQuestion(g, m, playerIndex, canonicalQ) {
+  if (!isHackerRoom(g) || !m || !canonicalQ || !Array.isArray(canonicalQ[1]) || canonicalQ[1].length !== 4) {
+    return canonicalQ ? { options: canonicalQ[1], correctChoice: canonicalQ[2] } : null;
+  }
+  if (!m.hackerShuffles) m.hackerShuffles = {};
+  if (m.hackerShuffles[playerIndex]) {
+    return m.hackerShuffles[playerIndex];
+  }
+  const rng = makeSeededRng(`${g.code}:${m.username}:${g.created || 0}:bag`);
+  const bag = createBalancedPositionBag(playerIndex + 1, rng);
+  const optRng = makeSeededRng(`${g.code}:${m.username}:${g.created || 0}:q:${playerIndex}`);
+  const result = shuffleHackerQuestion(canonicalQ, bag[playerIndex], optRng);
+  m.hackerShuffles[playerIndex] = result;
+  return result;
+}
+
+/** Cursor-aware question lookup: Hacker Mode recycles the pool by wrapping. */
+function hackerQuestionIndex(g, m) {
+  const total = Array.isArray(g?.questions) ? g.questions.length : 0;
+  if (total === 0) return 0;
+  const cursor = Number.isInteger(m?.index) ? Math.max(0, m.index) : 0;
+  const order = Array.isArray(m?.questionOrder) && m.questionOrder.length === total ? m.questionOrder : null;
+  const raw = order ? order[cursor % total] : (cursor % total);
+  if (!Number.isInteger(raw) || raw < 0 || raw >= total) return 0;
+  return raw;
+}
+
+function hackerStatsFor(m) {
+  const stats = m?.hackerStats || { correct: 0, incorrect: 0, answered: 0 };
+  const answered = stats.answered || 0;
+  const accuracy = answered > 0 ? Math.round(((stats.correct || 0) / answered) * 100) : 0;
+  return {
+    correct: stats.correct || 0,
+    incorrect: stats.incorrect || 0,
+    timedOut: 0,
+    answered,
+    accuracy,
+    accuracyPercent: accuracy,
+    total: answered,
+    totalQuestions: answered
+  };
+}
+
+function findMyHack(g, username, predicate) {
+  const hacks = Object.values(g?.hacker?.hacks || {});
+  for (let i = hacks.length - 1; i >= 0; i -= 1) {
+    if (predicate(hacks[i], username)) return hacks[i];
+  }
+  return null;
+}
+
+/** Member-scoped Hacker payload. Never contains unselected box results or secrets. */
+function hackerView(g, u) {
+  const mem = g.members?.[u?.username];
+  const isPlayer = !!mem && (mem.role || 'player') !== 'spectator';
+  const boxes = mem?.hackerBoxes || null;
+  const selected = boxes && boxes.selected !== null && boxes.selected !== undefined ? boxes.selected : null;
+  const revealed = selected !== null;
+
+  const myHack = isPlayer
+    ? findMyHack(g, u?.username, h => h.attacker === u?.username)
+    : null;
+  const activeIntrusion = isPlayer
+    ? findMyHack(g, u?.username, h => (
+      h.target === u?.username
+      && h.state === 'resolved'
+      && h.result?.success === true
+      && h.defense?.active === true
+      && !h.defense?.submitted
+      && now() < (h.defense?.expiresAt || 0)
+    ))
+    : null;
+  const lastDefense = isPlayer
+    ? findMyHack(g, u?.username, h => (
+      h.target === u?.username
+      && h.state === 'resolved'
+      && h.result?.success === true
+    ))
+    : null;
+
+  return {
+    credits: Math.max(0, Math.floor(Number(mem?.credits) || 0)),
+    isPlayer,
+    identity: {
+      name: hackerIdentityName(mem),
+      avatar: hackerIdentityAvatar(mem),
+      set: Boolean(hackerIdentityName(mem) && hackerIdentityAvatar(mem))
+    },
+    passwordSelected: hasSelectedPassword(mem),
+    passwordChoices: isPlayer && !hasSelectedPassword(mem) ? (mem?.secret?.choices || []) : [],
+    stats: {
+      correct: mem?.hackerStats?.correct || 0,
+      incorrect: mem?.hackerStats?.incorrect || 0,
+      answered: mem?.hackerStats?.answered || 0,
+      hackAttempted: mem?.hacks?.attempted || 0,
+      hackSucceeded: mem?.hacks?.succeeded || 0,
+      hackFailed: mem?.hacks?.failed || 0,
+      defenseSuccesses: mem?.defense?.successes || 0,
+      defenseFailures: mem?.defense?.failures || 0
+    },
+    boxes: boxes ? {
+      forCursor: boxes.forCursor,
+      selected: revealed ? selected : null,
+      available: !revealed,
+      current: boxes.forCursor === (mem?.index ?? 0),
+      hackStatus: boxes.hackStatus || null,
+      hackId: boxes.hackId || null,
+      options: boxes.boxes.map((box, index) => (revealed
+        ? { id: index, kind: box.kind, base: box.base || 0, multiplier: box.multiplier || 0, credits: box.credits || 0 }
+        : { id: index, kind: 'hidden' })),
+      outcome: revealed ? {
+        kind: boxes.boxes[selected]?.kind || 'credits',
+        base: boxes.boxes[selected]?.base || 0,
+        multiplier: boxes.boxes[selected]?.multiplier || 0,
+        credits: boxes.boxes[selected]?.credits || 0
+      } : null,
+      resolution: revealed ? (boxes.resolution || null) : null
+    } : null,
+    hack: myHack ? {
+      id: myHack.id,
+      target: myHack.target,
+      targetName: hackerIdentityName(g.members?.[myHack.target]) || g.members?.[myHack.target]?.name || myHack.target,
+      targetAvatar: hackerIdentityAvatar(g.members?.[myHack.target]) || null,
+      state: myHack.state,
+      deadlineAt: myHack.deadlineAt,
+      guessedOptionId: myHack.guess || null,
+      options: myHack.state === 'pending' ? myHack.options : [],
+      result: myHack.result || null
+    } : null,
+    defense: activeIntrusion ? {
+      id: activeIntrusion.id,
+      attacker: activeIntrusion.attacker,
+      attackerName: hackerIdentityName(g.members?.[activeIntrusion.attacker]) || g.members?.[activeIntrusion.attacker]?.name || activeIntrusion.attacker,
+      attackerAvatar: hackerIdentityAvatar(g.members?.[activeIntrusion.attacker]) || null,
+      stolenAmount: Math.max(0, Math.floor(Number(activeIntrusion.result?.transferred) || 0)),
+      triggeredAt: activeIntrusion.defense?.triggeredAt || activeIntrusion.resolvedAt || 0,
+      deadlineAt: activeIntrusion.defense?.expiresAt || 0,
+      durationMs: TARGET_INTRUSION_MS,
+      prompt: activeIntrusion.defense?.prompt || '',
+      challenge: activeIntrusion.defense?.challenge || null,
+      submitted: !!activeIntrusion.defense?.submitted
+    } : null,
+    lastDefense: lastDefense ? {
+      id: lastDefense.id,
+      attacker: lastDefense.attacker,
+      resolvedAt: lastDefense.resolvedAt || 0,
+      result: lastDefense.result || null
+    } : null,
+    transactions: (g.hacker?.transactions || []).slice(-10)
+  };
+}
+
 function view(g, u, timeOverride) {
   const mem = g.members[u.username];
+  const isHacker = isHackerRoom(g);
   const isSpectator = mem?.role === 'spectator';
   const playerIndex = mem ? (mem.index ?? 0) : 0;
-  const myCompleted = !!mem?.completed || (mem && playerIndex >= g.questions.length);
+  const myCompleted = isHacker ? false : (!!mem?.completed || (mem && playerIndex >= g.questions.length));
 
-  const questionIndex = (mem && mem.questionOrder && mem.questionOrder[playerIndex] !== undefined)
-    ? mem.questionOrder[playerIndex]
-    : playerIndex;
+  const questionIndex = isHacker
+    ? hackerQuestionIndex(g, mem)
+    : ((mem && mem.questionOrder && mem.questionOrder[playerIndex] !== undefined)
+      ? mem.questionOrder[playerIndex]
+      : playerIndex);
   const currentQIndex = Math.min(questionIndex, Math.max(0, g.questions.length - 1));
   const current = g.questions[currentQIndex];
+  const shuffledCurrent = (isHacker && !isSpectator && current)
+    ? getHackerShuffledQuestion(g, mem, playerIndex, current)
+    : null;
+  const displayOptions = shuffledCurrent ? shuffledCurrent.options : current?.[1];
+  const displayCorrect = shuffledCurrent ? shuffledCurrent.correctChoice : current?.[2];
 
   const answered = mem?.answered?.[playerIndex];
   const details = mem?.answerDetails?.[playerIndex];
@@ -1327,6 +1640,7 @@ function view(g, u, timeOverride) {
   const allActiveCompleted = activePlayers.length > 0 && activePlayers.every(m => m.completed || (m.index ?? 0) >= g.questions.length);
   const allActiveAnswered = activePlayers.length > 0 && activePlayers.every(m => {
     const pIdx = m.index ?? 0;
+    if (isHacker) return m.answered?.[pIdx] !== undefined && m.answered?.[pIdx] >= 0;
     return m.completed || pIdx >= g.questions.length || (m.answered?.[pIdx] !== undefined && m.answered?.[pIdx] >= 0);
   });
   const canAdvance = !isSpectator && !myCompleted && (answered !== undefined && answered >= 0);
@@ -1335,6 +1649,7 @@ function view(g, u, timeOverride) {
     code: g.code,
     host: g.host,
     hostRole: g.hostRole || 'player',
+    theme: g.theme || THEME_DEFAULT,
     isCustomTopic: !!g.isCustomTopic,
     title: g.title,
     difficulty: g.difficulty,
@@ -1343,7 +1658,7 @@ function view(g, u, timeOverride) {
     duration: g.duration,
     metadata: g.metadata || {},
     status: g.status,
-    score: mem ? mem.score : 0,
+    score: isHacker ? Math.max(0, Math.floor(Number(mem?.credits) || 0)) : (mem ? mem.score : 0),
     index: playerIndex,
     completed: myCompleted,
     total: g.questions.length,
@@ -1359,9 +1674,26 @@ function view(g, u, timeOverride) {
     roundReady: allActiveAnswered,
     canAdvance,
     serverTime: currentTime,
-    stats: mem ? calculatePlayerStats(g.questions, mem.answered, mem.answerDetails, g.status === 'playing' && !myCompleted, playerIndex, mem.questionOrder) : null,
+    stats: mem ? (isHacker ? hackerStatsFor(mem) : calculatePlayerStats(g.questions, mem.answered, mem.answerDetails, g.status === 'playing' && !myCompleted, playerIndex, mem.questionOrder)) : null,
     members: Object.values(g.members).map(m => {
       const pIdx = m.index ?? 0;
+      if (isHacker) {
+        return {
+          username: m.username,
+          name: hackerIdentityName(m) || m.name,
+          avatar: hackerIdentityAvatar(m),
+          identitySet: Boolean(hackerIdentityName(m) && hackerIdentityAvatar(m)),
+          role: m.role || 'player',
+          score: Math.max(0, Math.floor(Number(m.credits) || 0)),
+          credits: Math.max(0, Math.floor(Number(m.credits) || 0)),
+          index: pIdx,
+          completed: false,
+          answered: m.answered?.[pIdx] !== undefined && m.answered?.[pIdx] >= 0,
+          ready: (m.role || 'player') === 'spectator' ? true : hasSelectedPassword(m),
+          timedOut: false,
+          stats: hackerStatsFor(m)
+        };
+      }
       const isCompleted = !!m.completed || pIdx >= g.questions.length;
       return {
         username: m.username,
@@ -1375,7 +1707,9 @@ function view(g, u, timeOverride) {
         stats: calculatePlayerStats(g.questions, m.answered, m.answerDetails, g.status === 'playing' && !isCompleted, pIdx, m.questionOrder)
       };
     }),
-    leaderboard: Object.values(g.members)
+    hacker: isHacker ? hackerView(g, u) : null,
+    hackerLeaderboard: isHacker ? buildHackerLeaderboard(g) : null,
+    leaderboard: isHacker ? buildHackerLeaderboard(g) : Object.values(g.members)
       .filter(m => m.role !== 'spectator')
       .map(m => {
         const pIdx = m.index ?? 0;
@@ -1399,7 +1733,7 @@ function view(g, u, timeOverride) {
     question: (g.status === 'playing' && !isSpectator && !myCompleted && current) ? {
       id: current.id || `q_${playerIndex}`,
       prompt: current[0],
-      options: current[1]
+      options: displayOptions
     } : (isSpectator && g.status === 'playing' && current) ? {
       id: current.id || 'q_0',
       prompt: current[0],
@@ -1407,9 +1741,9 @@ function view(g, u, timeOverride) {
     } : null,
     answer: (!isSpectator && (answered !== undefined || details) && current) ? {
       selected: details?.timedOut ? null : (answered !== undefined ? answered : details?.choice),
-      correct: current[2],
+      correct: displayCorrect,
       explanation: current[3] || current.explanation || '',
-      isCorrect: details ? details.isCorrect : (answered === current[2]),
+      isCorrect: details ? details.isCorrect : (answered === displayCorrect),
       pointsEarned: details ? details.pointsEarned : 0,
       timedOut: false
     } : null
@@ -1504,19 +1838,40 @@ async function tick(g) {
       g.roundEnd = null;
       g.lastAnswer = 0;
       delete g.answerDeadlineAt;
+      if (isHackerRoom(g)) {
+        g.hacker = { hacks: {}, targetHistory: [], transactions: [] };
+      }
       for (const m of Object.values(g.members)) {
-        m.index = m.index ?? 0;
-        m.completed = m.completed ?? false;
+        m.index = 0;
+        m.completed = false;
         m.questionStartedAt = currentTime;
+        if (isHackerRoom(g) && (m.role || 'player') !== 'spectator') {
+          m.credits = 0;
+          m.score = 0;
+          m.answered = {};
+          m.answerDetails = {};
+          m.hackerStats = { correct: 0, incorrect: 0, answered: 0 };
+          m.hacks = { attempted: 0, succeeded: 0, failed: 0 };
+          m.defense = { successes: 0, failures: 0 };
+          m.hackerBoxes = null;
+          m.questionOrder = generateShuffledOrder(g.questions.length);
+        }
       }
       await db.set('games', g.code, g);
     }
     return;
   }
   if (g.status !== 'playing') return;
+  const hackerHacksSettled = isHackerRoom(g) ? settleHacks(g, currentTime) : false;
   if (currentTime >= g.endsAt) {
+    if (isHackerRoom(g)) settleAllHacksForFinish(g, currentTime);
     g.status = 'finished';
     await db.set('games', g.code, g);
+    return;
+  }
+  if (isHackerRoom(g)) {
+    // Hacker Mode is duration-based: exhausting the question pool must not end it.
+    if (hackerHacksSettled) await db.set('games', g.code, g);
     return;
   }
   const activePlayers = Object.values(g.members).filter(m => m.role !== 'spectator');
@@ -1794,6 +2149,7 @@ app.post('/api/games', route(async (req, res) => {
     });
 
     const hostRole = (req.body.hostRole === 'spectator' || req.body.metadata?.hostRole === 'spectator') ? 'spectator' : 'player';
+    const theme = normalizeTheme(req.body.theme || req.body.metadata?.theme);
     let code;
     do { code = generateRoomCode(); } while (await db.get('games', code));
 
@@ -1814,6 +2170,9 @@ app.post('/api/games', route(async (req, res) => {
     }
 
     const hostMem = member(req.user, hostRole);
+    if (theme === THEME_HACKER && hostRole !== 'spectator') {
+      initHackerMember(hostMem);
+    }
     if (isCustomTopic && hostRole !== 'spectator') {
       hostMem.questionOrder = generateShuffledOrder(questions.length);
     }
@@ -1823,6 +2182,7 @@ app.post('/api/games', route(async (req, res) => {
       code,
       host: req.user.username,
       hostRole,
+      theme,
       isCustomTopic: !!isCustomTopic,
       title: validatedConfig.topic + ' challenge',
       difficulty: req.body.difficulty || (['Pre-A1', 'A1', 'A2'].includes(validatedConfig.cefrLevel) ? 'Beginner' : ['C1', 'C2'].includes(validatedConfig.cefrLevel) ? 'Advanced' : 'Intermediate'),
@@ -1841,6 +2201,7 @@ app.post('/api/games', route(async (req, res) => {
       index: 0,
       lastAnswer: 0,
       members: { [req.user.username]: hostMem },
+      hacker: theme === THEME_HACKER ? { hacks: {}, targetHistory: [], transactions: [] } : undefined,
       questions
     };
     await db.set('games', code, g);
@@ -1863,38 +2224,20 @@ app.post('/api/games/join', route(async (req, res) => {
     if (!['waiting', 'countdown', 'playing'].includes(g.status) && !g.members[req.user.username]) {
       fail('That game is not available to join.');
     }
+    if (isHackerRoom(g) && g.status !== 'waiting' && !g.members[req.user.username]) {
+      fail('This hacker room has already started. Ask the host for a fresh room.', 400);
+    }
     if (!g.members[req.user.username]) {
       const socialState = await getSocialState();
       const memberUsernames = Object.keys(g.members || {});
       if (memberUsernames.some(mUser => mUser !== req.user.username && isBlockedBetween(socialState, req.user.username, mUser))) {
         fail('You cannot join this game room.', 403);
       }
-      const activeCount = Object.values(g.members).filter(m => m.role !== 'spectator').length;
-      const spectatorCount = Object.values(g.members).filter(m => m.role === 'spectator').length;
       const joinRole = (req.body.role === 'spectator' || req.body.metadata?.role === 'spectator') ? 'spectator' : 'player';
-
-      if (joinRole === 'spectator') {
-        if (spectatorCount >= MAX_SPECTATORS) {
-          fail(`This room has reached maximum spectator capacity (${MAX_SPECTATORS} spectators).`, 400);
-        }
-      } else {
-        if (activeCount >= MAX_ACTIVE_PLAYERS) {
-          fail(`This room is full (${MAX_ACTIVE_PLAYERS} active players).`, 400);
-        }
-      }
-
-      const newMem = member(req.user, joinRole);
-      if (g.isCustomTopic && joinRole !== 'spectator') {
-        let guestOrder = generateShuffledOrder(g.questions.length);
-        const existingHost = Object.values(g.members).find(m => m.role !== 'spectator' && m.questionOrder);
-        if (g.questions.length > 1 && existingHost?.questionOrder) {
-          if (guestOrder[0] === existingHost.questionOrder[0]) {
-            [guestOrder[0], guestOrder[1]] = [guestOrder[1], guestOrder[0]];
-          }
-        }
-        newMem.questionOrder = guestOrder;
-      }
-      g.members[req.user.username] = newMem;
+      joinMemberToRoom(g, req.user, joinRole);
+      await db.set('games', code, g);
+    } else if (isHackerRoom(g) && (g.members[req.user.username].role || 'player') !== 'spectator') {
+      repairHackerMember(g.members[req.user.username]);
       await db.set('games', code, g);
     }
     res.json(view(g, req.user));
@@ -1919,6 +2262,13 @@ app.post('/api/games/:code/start', route(async (req, res) => {
     if (g.status === 'playing') fail('This game has already started.', 400);
     if (g.status === 'finished') fail('This game has finished.', 400);
     if (g.status !== 'waiting') fail('This game cannot be started.', 400);
+
+    if (isHackerRoom(g)) {
+      // Hacker sessions no longer wait for passphrases: everyone locks a key
+      // after the countdown and joins the run the moment they pick one.
+      const players = Object.values(g.members).filter(m => (m.role || 'player') !== 'spectator');
+      if (players.length === 0) fail('At least one player must join before starting.', 400);
+    }
 
     const currentTime = now();
     g.status = 'countdown';
@@ -1956,6 +2306,9 @@ app.post('/api/games/:code/answer', route(async (req, res) => {
     if (m.role === 'spectator') fail('Spectators cannot submit answers.', 403);
     await tick(g);
     if (g.status !== 'playing') fail('Game is not in a valid answering state.');
+    if (isHackerRoom(g) && !hasSelectedPassword(m)) {
+      fail('Lock your passphrase before answering.', 400);
+    }
 
     const currentTime = now();
     if (currentTime >= g.endsAt) {
@@ -1964,17 +2317,20 @@ app.post('/api/games/:code/answer', route(async (req, res) => {
       fail('Game duration has expired.', 400);
     }
 
+    const hackerRoom = isHackerRoom(g);
     const playerIndex = m.index ?? 0;
-    if (m.completed || playerIndex >= g.questions.length) {
+    if (!hackerRoom && (m.completed || playerIndex >= g.questions.length)) {
       fail('You have already completed all questions.', 400);
     }
 
     if (req.body.index !== undefined && playerIndex !== req.body.index) {
       fail('The next question has started.');
     }
-    const questionIndex = (m.questionOrder && m.questionOrder[playerIndex] !== undefined)
-      ? m.questionOrder[playerIndex]
-      : playerIndex;
+    const questionIndex = hackerRoom
+      ? hackerQuestionIndex(g, m)
+      : ((m.questionOrder && m.questionOrder[playerIndex] !== undefined)
+        ? m.questionOrder[playerIndex]
+        : playerIndex);
     const currentQ = g.questions[questionIndex];
     if (!currentQ) fail('Question not found.', 404);
     if (req.body.questionId) {
@@ -1996,33 +2352,63 @@ app.post('/api/games/:code/answer', route(async (req, res) => {
 
     m.answered[playerIndex] = choice;
     g.lastAnswer = currentTime;
-    const correctChoice = currentQ[2];
+    const hackerShuffled = hackerRoom ? getHackerShuffledQuestion(g, m, playerIndex, currentQ) : null;
+    const correctChoice = hackerShuffled ? hackerShuffled.correctChoice : currentQ[2];
     const isCorrect = choice === correctChoice;
     let points = 0;
-    if (isCorrect) {
-      const elapsedSec = Math.max(0, Math.floor((currentTime - (m.questionStartedAt || g.startedAt || currentTime)) / 1000));
-      const speedBonus = Math.max(0, 20 - elapsedSec) * 5;
-      points = 100 + speedBonus;
-      m.score = (m.score || 0) + points;
-    }
     if (!m.answerDetails) m.answerDetails = {};
-    m.answerDetails[playerIndex] = {
-      choice,
-      correctChoice,
-      isCorrect,
-      pointsEarned: points,
-      timedOut: false,
-      timestamp: currentTime
-    };
 
-    if (playerIndex + 1 >= g.questions.length) {
-      m.completed = true;
-    }
+    if (hackerRoom) {
+      // Hacker Mode: credits replace points, and a correct answer opens one
+      // fresh set of three mystery boxes for this question only.
+      if (!m.hackerStats) m.hackerStats = { correct: 0, incorrect: 0, answered: 0 };
+      m.hackerStats.answered = (m.hackerStats.answered || 0) + 1;
+      if (isCorrect) {
+        m.hackerStats.correct = (m.hackerStats.correct || 0) + 1;
+        m.hackerBoxes = {
+          forCursor: playerIndex,
+          boxes: createHackerBoxes(),
+          selected: null,
+          createdAt: currentTime
+        };
+      } else {
+        m.hackerStats.incorrect = (m.hackerStats.incorrect || 0) + 1;
+        m.hackerBoxes = null;
+      }
+      m.answerDetails[playerIndex] = {
+        choice,
+        correctChoice,
+        isCorrect,
+        pointsEarned: 0,
+        timedOut: false,
+        timestamp: currentTime
+      };
+      m.score = Math.max(0, Math.floor(Number(m.credits) || 0));
+    } else {
+      if (isCorrect) {
+        const elapsedSec = Math.max(0, Math.floor((currentTime - (m.questionStartedAt || g.startedAt || currentTime)) / 1000));
+        const speedBonus = Math.max(0, 20 - elapsedSec) * 5;
+        points = 100 + speedBonus;
+        m.score = (m.score || 0) + points;
+      }
+      m.answerDetails[playerIndex] = {
+        choice,
+        correctChoice,
+        isCorrect,
+        pointsEarned: points,
+        timedOut: false,
+        timestamp: currentTime
+      };
 
-    const activePlayers = Object.values(g.members).filter(mem => mem.role !== 'spectator');
-    const allDone = activePlayers.length > 0 && activePlayers.every(mem => mem.completed || (mem.index ?? 0) >= g.questions.length);
-    if (allDone) {
-      g.status = 'finished';
+      if (playerIndex + 1 >= g.questions.length) {
+        m.completed = true;
+      }
+
+      const activePlayers = Object.values(g.members).filter(mem => mem.role !== 'spectator');
+      const allDone = activePlayers.length > 0 && activePlayers.every(mem => mem.completed || (mem.index ?? 0) >= g.questions.length);
+      if (allDone) {
+        g.status = 'finished';
+      }
     }
 
     if (isCorrect) {
@@ -2066,13 +2452,40 @@ app.post('/api/games/:code/next', route(async (req, res) => {
       fail('Game duration has expired.', 400);
     }
 
+    const hackerRoom = isHackerRoom(g);
     const playerIndex = m.index ?? 0;
-    if (m.completed || playerIndex >= g.questions.length) {
+    if (!hackerRoom && (m.completed || playerIndex >= g.questions.length)) {
       fail('You have already completed all questions.', 400);
     }
     const answered = m.answered?.[playerIndex] !== undefined && m.answered?.[playerIndex] >= 0;
     if (!answered) {
       fail('Please answer the question before proceeding.', 400);
+    }
+
+    if (hackerRoom) {
+      if (m.hackerBoxes && m.hackerBoxes.forCursor === playerIndex &&
+        (m.hackerBoxes.selected === null || m.hackerBoxes.selected === undefined)) {
+        fail('Choose one mystery box before continuing.', 400);
+      }
+      const pendingHack = Object.values(g.hacker?.hacks || {})
+        .some(h => h && h.state === 'pending' && h.attacker === m.username);
+      if (pendingHack) fail('Finish your current hacking sequence first.', 400);
+
+      m.index = playerIndex + 1;
+      const total = g.questions.length;
+      if (total > 0 && m.index % total === 0) {
+        // Exercised the whole pool: recycle with a fresh order that does not
+        // immediately repeat the question just answered.
+        const previous = hackerQuestionIndex(g, { index: m.index - 1, questionOrder: m.questionOrder });
+        let order = generateShuffledOrder(total);
+        if (total > 1 && order[0] === previous) {
+          order = [...order.slice(1), order[0]];
+        }
+        m.questionOrder = order;
+      }
+      m.questionStartedAt = currentTime;
+      await db.set('games', g.code, g);
+      return res.json(view(g, req.user));
     }
 
     if (playerIndex + 1 >= g.questions.length) {
@@ -2092,12 +2505,295 @@ app.post('/api/games/:code/next', route(async (req, res) => {
     res.json(view(g, req.user));
   });
 }));
+/* --------------------------------------------------------------------------
+   HACKER THEME ENDPOINTS
+   All handlers run inside the room lock, so password state, credits and hack
+   resolution can never interleave. Every branch re-checks membership, role and
+   theme server-side; nothing here trusts a client-provided balance or outcome.
+   -------------------------------------------------------------------------- */
+function loadHackerRoom(g, username) {
+  if (!g || !g.members[username]) fail('Game not found.', 404);
+  if (!isHackerRoom(g)) fail('This action is only available in the Hacker theme.', 400);
+  return g.members[username];
+}
+
+app.post('/api/games/:code/identity', route(async (req, res) => {
+  const code = normalizeCode(req.params.code);
+  await locked('game:' + code, async () => {
+    const g = await db.get('games', code);
+    const m = loadHackerRoom(g, req.user.username);
+    if ((m.role || 'player') === 'spectator') fail('Spectators do not set a hacker identity.', 403);
+    await tick(g);
+    if (g.status === 'finished') fail('This session has already ended.', 400);
+    if (!m.hackerIdentity) m.hackerIdentity = { name: null, avatar: null };
+
+    const rawName = req.body?.name;
+    if (rawName !== undefined) {
+      if (typeof rawName !== 'string') fail('Enter a nickname.', 400);
+      const nickname = rawName.trim();
+      if (nickname.length < 2 || nickname.length > 20) fail('Use a nickname of 2 to 20 characters.', 400);
+      m.hackerIdentity.name = nickname;
+    }
+
+    const rawAvatar = req.body?.avatar;
+    if (rawAvatar !== undefined) {
+      if (!HACKER_IDENTITIES.includes(rawAvatar)) fail('Choose one of the offered avatars.', 400);
+      m.hackerIdentity.avatar = rawAvatar;
+    }
+
+    if (rawName === undefined && rawAvatar === undefined) {
+      fail('Nothing to update.', 400);
+    }
+
+    await db.set('games', code, g);
+    res.json(view(g, req.user));
+  });
+}));
+
+app.post('/api/games/:code/password', route(async (req, res) => {
+  const code = normalizeCode(req.params.code);
+  await locked('game:' + code, async () => {
+    const g = await db.get('games', code);
+    const m = loadHackerRoom(g, req.user.username);
+    if ((m.role || 'player') === 'spectator') fail('Spectators do not choose a password.', 403);
+    await tick(g);
+    if (!['waiting', 'countdown', 'playing'].includes(g.status)) fail('Password selection is closed.', 400);
+    if (hasSelectedPassword(m)) fail('You already selected a password.', 400);
+
+    const choiceIndex = Number(req.body?.choiceIndex);
+    const choices = m.secret?.choices || [];
+    if (!Number.isInteger(choiceIndex) || choiceIndex < 0 || choiceIndex >= choices.length) {
+      fail('Choose one of the offered passwords.', 400);
+    }
+
+    const plain = choices[choiceIndex];
+    const { salt, hash } = hashPassword(plain);
+    m.secret = { choices, selected: choiceIndex, salt, hash };
+    m.passwordSelected = true;
+    await db.set('games', code, g);
+    res.json(view(g, req.user));
+  });
+}));
+
+app.post('/api/games/:code/hacker/select-box', route(async (req, res) => {
+  const code = normalizeCode(req.params.code);
+  await locked('game:' + code, async () => {
+    const g = await db.get('games', code);
+    const m = loadHackerRoom(g, req.user.username);
+    if ((m.role || 'player') === 'spectator') fail('Spectators cannot open mystery boxes.', 403);
+    await tick(g);
+    if (g.status !== 'playing') fail('The game is no longer accepting rewards.', 400);
+
+    const boxes = m.hackerBoxes;
+    if (!boxes || boxes.forCursor !== (m.index ?? 0)) fail('No mystery boxes are available right now.', 400);
+    if (boxes.selected !== null && boxes.selected !== undefined) {
+      fail('You already opened a box for this question.', 409);
+    }
+
+    const boxIndex = Number(req.body?.boxIndex);
+    if (!Number.isInteger(boxIndex) || boxIndex < 0 || boxIndex >= boxes.boxes.length) {
+      fail('Choose one of the mystery boxes.', 400);
+    }
+
+    if (!g.hacker) g.hacker = { hacks: {}, targetHistory: [], transactions: [] };
+    if (!Array.isArray(g.hacker.transactions)) g.hacker.transactions = [];
+    const txId = transactionId('box', code, m.username, boxes.forCursor);
+    if (g.hacker.transactions.some(t => t && t.id === txId)) {
+      fail('This reward was already claimed.', 409);
+    }
+
+    const outcome = boxes.boxes[boxIndex];
+    const stamp = now();
+    boxes.selected = boxIndex;
+    boxes.resolvedAt = stamp;
+
+    if (outcome.kind === 'credits') {
+      const applied = applyCreditOutcome(m, outcome);
+      boxes.resolution = applied;
+      m.score = Math.max(0, Math.floor(Number(m.credits) || 0));
+      g.hacker.transactions.push({
+        id: txId,
+        type: 'box_credits',
+        username: m.username,
+        amount: applied.gain,
+        effect: applied.effect,
+        before: applied.before,
+        after: applied.after,
+        base: outcome.base,
+        multiplier: outcome.multiplier,
+        at: stamp
+      });
+    } else if (outcome.kind === 'nothing') {
+      const currentBal = Math.max(0, Math.floor(Number(m.credits) || 0));
+      boxes.resolution = {
+        kind: 'nothing',
+        effect: 'NOTHING',
+        before: currentBal,
+        after: currentBal,
+        gain: 0
+      };
+      g.hacker.transactions.push({
+        id: txId,
+        type: 'box_nothing',
+        username: m.username,
+        amount: 0,
+        effect: 'NOTHING',
+        before: currentBal,
+        after: currentBal,
+        base: 0,
+        multiplier: 0,
+        at: stamp
+      });
+    } else {
+      const target = pickHackTarget(g, m.username);
+      if (!target || !hasSelectedPassword(target)) {
+        boxes.hackStatus = 'no_target';
+        g.hacker.transactions.push({ id: txId, type: 'box_hack_no_target', username: m.username, at: stamp });
+      } else {
+        const options = buildHackOptions(target.secret);
+        const challenge = generateDefenseChallenge();
+        const hackId = newHackId();
+        const targetChoice = target.secret.choices[target.secret.selected];
+        const correctOption = options.find(o => o.text === targetChoice);
+        if (!options || !correctOption) {
+          boxes.hackStatus = 'no_target';
+          g.hacker.transactions.push({ id: txId, type: 'box_hack_no_target', username: m.username, at: stamp });
+        } else {
+          g.hacker.hacks[hackId] = {
+            id: hackId,
+            attacker: m.username,
+            target: target.username,
+            options,
+            correctOptionId: correctOption.id,
+            guess: null,
+            createdAt: stamp,
+            deadlineAt: null,
+            defense: {
+              type: challenge.type,
+              prompt: challenge.prompt,
+              challenge: challenge.challenge,
+              answer: challenge.answer,
+              submitted: false,
+              correct: false,
+              submittedAt: null,
+              active: false,
+              triggeredAt: null,
+              expiresAt: null
+            },
+            state: 'pending',
+            result: null
+          };
+          recordTargetHistory(g, target.username);
+          boxes.hackStatus = 'started';
+          boxes.hackId = hackId;
+        }
+      }
+      g.hacker.transactions.push({ id: txId, type: 'box_hack', username: m.username, at: stamp });
+    }
+
+    if (g.hacker.transactions.length > 400) {
+      g.hacker.transactions.splice(0, g.hacker.transactions.length - 400);
+    }
+    await db.set('games', code, g);
+    res.json(view(g, req.user));
+  });
+}));
+
+app.post('/api/games/:code/hacker/hack/guess', route(async (req, res) => {
+  const code = normalizeCode(req.params.code);
+  await locked('game:' + code, async () => {
+    const g = await db.get('games', code);
+    const m = loadHackerRoom(g, req.user.username);
+    if ((m.role || 'player') === 'spectator') fail('Spectators cannot hack.', 403);
+    await tick(g);
+
+    const hackId = String(req.body?.hackId || '');
+    const hack = g.hacker?.hacks?.[hackId];
+    if (!hack) fail('Hacking attempt not found.', 404);
+    if (hack.attacker !== m.username) fail('This hacking attempt is not yours.', 403);
+
+    const stamp = now();
+    if (hack.state === 'expired' || g.status !== 'playing') {
+      if (hack.state === 'pending') settleAllHacksForFinish(g, stamp);
+      await db.set('games', code, g);
+      return res.json(view(g, req.user));
+    }
+    if (hack.state !== 'pending') fail('This hacking attempt has already resolved.', 409);
+    if (hack.guess != null) fail('You already used your attempt.', 409);
+
+    const optionId = String(req.body?.optionId || '');
+    if (!hack.options.some(o => o.id === optionId)) fail('Choose one of the password options.', 400);
+
+    hack.guess = optionId;
+    hack.guessedAt = stamp;
+    settleHacks(g, stamp);
+    if (hack.result?.transferred > 0) {
+      if (!Array.isArray(g.hacker.transactions)) g.hacker.transactions = [];
+      g.hacker.transactions.push({
+        id: transactionId('hack', code, m.username, hack.id),
+        type: 'hack_steal',
+        attacker: m.username,
+        target: hack.target,
+        amount: hack.result.transferred,
+        at: stamp
+      });
+    }
+    await db.set('games', code, g);
+    res.json(view(g, req.user));
+  });
+}));
+
+app.post('/api/games/:code/hacker/hack/defend', route(async (req, res) => {
+  const code = normalizeCode(req.params.code);
+  await locked('game:' + code, async () => {
+    const g = await db.get('games', code);
+    const m = loadHackerRoom(g, req.user.username);
+    if ((m.role || 'player') === 'spectator') fail('Spectators cannot defend.', 403);
+    await tick(g);
+
+    const hackId = String(req.body?.hackId || '');
+    const hack = g.hacker?.hacks?.[hackId];
+    if (!hack) fail('Intrusion alert not found.', 404);
+    if (hack.target !== m.username) fail('This intrusion alert is not yours.', 403);
+
+    const stamp = now();
+    if (!hack.defense?.active || hack.defense?.submitted) {
+      await db.set('games', code, g);
+      return res.json(view(g, req.user));
+    }
+
+    if (req.body?.expired === true || stamp >= (hack.defense?.expiresAt || 0) || g.status !== 'playing') {
+      hack.defense.active = false;
+      hack.defense.expiredAt = stamp;
+      await db.set('games', code, g);
+      return res.json(view(g, req.user));
+    }
+
+    const correct = checkDefenseAnswer(hack.defense.type, hack.defense.answer, req.body?.answer);
+    if (correct) {
+      hack.defense.submitted = true;
+      hack.defense.correct = true;
+      hack.defense.submittedAt = stamp;
+      hack.defense.active = false;
+    } else {
+      hack.defense.lastWrongAt = stamp;
+    }
+    await db.set('games', code, g);
+    const payload = view(g, req.user);
+    if (!correct) payload.hackerDefenseFeedback = 'incorrect';
+    res.json(payload);
+  });
+}));
+
 app.post('/api/games/:code/leave', route(async (req, res) => {
   const code = normalizeCode(req.params.code);
   await locked('game:' + code, async () => {
     const g = await db.get('games', code);
     if (g?.members[req.user.username]) {
       delete g.members[req.user.username];
+      if (isHackerRoom(g)) {
+        settleHacks(g, now());
+      }
       if (g.host === req.user.username) {
         g.host = Object.keys(g.members)[0] || null;
         if (g.host) {
@@ -2106,7 +2802,8 @@ app.post('/api/games/:code/leave', route(async (req, res) => {
       }
       if (!g.host) {
         g.status = 'finished';
-      } else if (g.status === 'playing') {
+      } else if (g.status === 'playing' && !isHackerRoom(g)) {
+        // Hacker Mode ignores pool exhaustion; it only ends on the timer.
         const activePlayers = Object.values(g.members).filter(m => m.role !== 'spectator');
         if (activePlayers.length > 0 && activePlayers.every(m => m.completed || (m.index ?? 0) >= g.questions.length)) {
           g.status = 'finished';
@@ -3225,6 +3922,9 @@ app.post('/api/games/invites/:invId/respond', route(async (req, res) => {
       });
       fail('That game has already finished.', 400);
     }
+    if (isHackerRoom(g) && g.status !== 'waiting' && !g.members[req.user.username]) {
+      fail('This hacker room has already started. Ask the host for a fresh room.', 400);
+    }
     if (g.status === 'playing') {
       fail('That match has already started.', 400);
     }
@@ -3240,21 +3940,8 @@ app.post('/api/games/invites/:invId/respond', route(async (req, res) => {
       });
       fail('You are already participating in this game.', 409);
     }
-    const activeCount = Object.values(g.members).filter(m => m.role !== 'spectator').length;
-    if (activeCount >= MAX_ACTIVE_PLAYERS) {
-      fail(`This room is full (${MAX_ACTIVE_PLAYERS} active players).`, 400);
-    }
 
-    const newMem = member(req.user, 'player');
-    if (g.isCustomTopic) {
-      let guestOrder = generateShuffledOrder(g.questions.length);
-      const existingHost = Object.values(g.members).find(m => m.role !== 'spectator' && m.questionOrder);
-      if (g.questions.length > 1 && existingHost?.questionOrder && guestOrder[0] === existingHost.questionOrder[0]) {
-        [guestOrder[0], guestOrder[1]] = [guestOrder[1], guestOrder[0]];
-      }
-      newMem.questionOrder = guestOrder;
-    }
-    g.members[req.user.username] = newMem;
+    joinMemberToRoom(g, req.user, 'player');
     await db.set('games', code, g);
 
     await locked('social:global', async () => {

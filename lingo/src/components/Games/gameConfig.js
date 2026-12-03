@@ -25,6 +25,27 @@ export const GAME_MODES = [
   },
 ];
 
+/**
+ * Game themes. Only Default and Hacker ship today; the selector is driven by
+ * this list so future themes (e.g. Swap) need no structural changes.
+ */
+export const GAME_THEMES = [
+  {
+    id: 'default',
+    label: 'Default',
+    tagline: 'Classic Lingo',
+    description: 'Points, speed bonuses, and the classic Lingo look.',
+    icon: 'Sparkles',
+  },
+  {
+    id: 'hacker',
+    label: 'Hacker',
+    tagline: 'Credit heist',
+    description: 'Pick a secret password, crack mystery boxes, and hack rival balances.',
+    icon: 'Terminal',
+  },
+];
+
 export const CEFR_LEVELS = [
   {
     id: 'Pre-A1',
@@ -174,6 +195,7 @@ export const HOST_ROLES = [
 
 export const DEFAULT_GAME_CONFIG = {
   mode: 'friends',
+  theme: 'default', // 'default' | 'hacker' — Friends Mode only
   cefrLevel: 'B1',
   topicType: 'suggested', // 'suggested' | 'custom'
   selectedTopic: 'Mixed English',
@@ -315,6 +337,9 @@ export function validateGameConfig(config) {
     if (!['player', 'spectator'].includes(config.hostRole)) {
       errors.hostRole = 'Please choose a host participation role.';
     }
+    if (!GAME_THEMES.some(theme => theme.id === config.theme)) {
+      errors.theme = 'Please choose a valid game theme.';
+    }
   }
 
   return {
@@ -375,8 +400,13 @@ export function mapConfigToBackend(config) {
     ? (Number(config.customQuestionCount) || 10)
     : Number(config.questionCountOption);
 
+  const theme = config.mode === 'friends' && GAME_THEMES.some(t => t.id === config.theme)
+    ? config.theme
+    : 'default';
+
   return {
     difficulty: mappedDifficulty,
+    theme,
     cefrLevel: config.cefrLevel,
     topic: mappedTopic,
     customTopic: isCustomTopic ? mappedTopic : undefined,
@@ -395,6 +425,7 @@ export function mapConfigToBackend(config) {
       targetDurationMinutes: actualDurationMinutes,
       targetQuestionCount: actualQuestions,
       hostRole: config.mode === 'friends' ? config.hostRole : 'player',
+      theme,
       allowFallback: !isCustomTopic,
       createdAt: Date.now(),
     },

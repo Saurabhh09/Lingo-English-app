@@ -11,6 +11,7 @@ import { CountdownLobby } from './CountdownLobby.jsx';
 import { FinishedGame } from './FinishedGame.jsx';
 import { SpectatorDashboard } from './SpectatorDashboard.jsx';
 import { GameClockTimer } from './GameClockTimer.jsx';
+import { HackerRoom } from './HackerRoom.jsx';
 import { Mascot } from '../../Art.jsx';
 import { getOrCreateStableShuffle, toOriginalIndex, toDisplayIndex, recordCorrectPositionMetric } from '../../../server/optionShuffler.mjs';
 
@@ -25,6 +26,9 @@ export function GameRoom({
   user,
   busy,
   action,
+  actionError,
+  onRetryAction,
+  onClearActionError,
   copyCode,
   api,
   notify,
@@ -65,6 +69,28 @@ export function GameRoom({
       dlg.close();
     }
   };
+
+  // =========================================================================
+  // 0. HACKER THEME (separate experience; never affects Default rooms)
+  // =========================================================================
+  if (game?.theme === 'hacker') {
+    return (
+      <HackerRoom
+        game={game}
+        user={user}
+        busy={busy}
+        action={action}
+        actionError={actionError}
+        onRetryAction={onRetryAction}
+        onClearActionError={onClearActionError}
+        copyCode={copyCode}
+        api={api}
+        notify={notify}
+        socialOverview={socialOverview}
+        refreshSocial={refreshSocial}
+      />
+    );
+  }
 
   // =========================================================================
   // 1. WAITING LOBBY (Redesigned to Match Friends Lobby Reference)

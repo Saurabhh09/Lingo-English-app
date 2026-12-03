@@ -2828,6 +2828,7 @@ export function calculateLevelProgress(level, userCompleted = []) {
 const FLAT_PATH_ITEMS = [];
 const CHECKPOINT_UNIT_MAP = new Map();
 const PRECEDING_CHECKPOINT_MAP = new Map();
+const PATH_ITEM_CONTEXT = new Map();
 
 for (const level of CEFR_LEVELS) {
   for (const section of level.sections || []) {
@@ -2848,6 +2849,9 @@ for (const level of CEFR_LEVELS) {
             PRECEDING_CHECKPOINT_MAP.set(item.realLessonId, prevItem);
           }
         }
+        const context = { level, section, unit };
+        PATH_ITEM_CONTEXT.set(item.id, context);
+        if (item.realLessonId) PATH_ITEM_CONTEXT.set(item.realLessonId, context);
         FLAT_PATH_ITEMS.push(item);
       }
     }
@@ -2866,6 +2870,62 @@ export function getNextPathItem(currentId) {
   const idx = FLAT_PATH_ITEMS.findIndex(item => (item.realLessonId || item.id) === currentId);
   if (idx === -1 || idx >= FLAT_PATH_ITEMS.length - 1) return null;
   return FLAT_PATH_ITEMS[idx + 1];
+}
+
+/**
+ * Returns the level/section/unit a path item (lesson or checkpoint) belongs to.
+ */
+export function getPathContextForItem(itemId) {
+  return PATH_ITEM_CONTEXT.get(itemId) || null;
+}
+
+export function getLevelForPathItem(itemId) {
+  return PATH_ITEM_CONTEXT.get(itemId)?.level || null;
+}
+
+/**
+ * First item on the continuous learning path (lesson OR checkpoint) that the user
+ * has not completed yet. Checkpoints live in progress.checkpoints, real lessons in
+ * progress.completed, so both must be considered before recommending a next step.
+ */
+export function getNextIncompletePathItem(completed = [], checkpoints = []) {
+  const doneLessons = new Set(Array.isArray(completed) ? completed : []);
+  const doneCheckpoints = new Set(Array.isArray(checkpoints) ? checkpoints : []);
+  for (const item of FLAT_PATH_ITEMS) {
+    const id = item.realLessonId || item.id;
+    if (!id) continue;
+    if (doneLessons.has(id) || doneCheckpoints.has(id) || doneCheckpoints.has(item.id)) continue;
+    return item;
+  }
+  return null;
+}
+
+/**
+ * The final assessment (last checkpoint) of a CEFR level, if it has one.
+ */
+export function getLevelCapstone(level) {
+  let capstone = null;
+  for (const section of level?.sections || []) {
+    for (const unit of section.units || []) {
+      for (const item of unit.lessons || []) {
+        if (item.isCheckpoint) capstone = item;
+      }
+    }
+  }
+  return capstone;
+}
+
+/**
+ * A level is mastered only when every real lesson AND its final assessment
+ * checkpoint are done, matching the unlock gate for the next level.
+ */
+export function isLevelMastered(level, completed = [], checkpoints = []) {
+  const lessons = getLevelLessons(level);
+  if (!lessons.length) return false;
+  if (!lessons.every(l => completed.includes(l.realLessonId || l.id))) return false;
+  const capstone = getLevelCapstone(level);
+  if (!capstone) return true;
+  return checkpoints.includes(capstone.id) || completed.includes(capstone.id);
 }
 
 /**
