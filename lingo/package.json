@@ -56,5 +56,8 @@
     "@types/react-dom": "^19.3.0",
     "rollup-plugin-visualizer": "^7.3.0",
     "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "tar": ">=8.0.2"
   }
 }
