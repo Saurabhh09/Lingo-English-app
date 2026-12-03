@@ -21,6 +21,7 @@ import {
   hashPassword,
   buildHackOptions,
   pickHackTarget,
+  diagnoseHackTarget,
   recordTargetHistory,
   generateDefenseChallenge,
   checkDefenseAnswer,
@@ -1385,9 +1386,24 @@ function initHackerMember(m) {
   m.hackerBoxes = null;
   m.passwordSelected = false;
   m.hackerIdentity = { name: null, avatar: null };
+  m.lastSeenAt = now();
+  m.disconnected = false;
   if (!m.secret) {
     m.secret = { choices: generatePasswordChoices(), selected: null, salt: null, hash: null };
   }
+}
+
+function touchMemberPresence(g, username, ts = now()) {
+  const m = g?.members?.[username];
+  if (!m) return false;
+  const prev = m.lastSeenAt || 0;
+  const wasDisconnected = m.disconnected === true;
+  m.disconnected = false;
+  if (!prev || ts - prev >= 8000 || wasDisconnected) {
+    m.lastSeenAt = ts;
+    return true;
+  }
+  return false;
 }
 
 function hasSelectedPassword(m) {
@@ -1405,6 +1421,8 @@ function repairHackerMember(m) {
   if (!m.hacks) m.hacks = { attempted: 0, succeeded: 0, failed: 0 };
   if (!m.defense) m.defense = { successes: 0, failures: 0 };
   if (!m.hackerIdentity) m.hackerIdentity = { name: null, avatar: null };
+  m.lastSeenAt = now();
+  m.disconnected = false;
   m.passwordSelected = hasSelectedPassword(m);
 }
 
@@ -1518,9 +1536,12 @@ function hackerView(g, u) {
   const selected = boxes && boxes.selected !== null && boxes.selected !== undefined ? boxes.selected : null;
   const revealed = selected !== null;
 
-  const myHack = isPlayer
-    ? findMyHack(g, u?.username, h => h.attacker === u?.username)
+  const myPendingHack = isPlayer
+    ? findMyHack(g, u?.username, h => h.attacker === u?.username && h.state === 'pending')
     : null;
+  const myHack = myPendingHack || (isPlayer
+    ? findMyHack(g, u?.username, h => h.attacker === u?.username)
+    : null);
   const activeIntrusion = isPlayer
     ? findMyHack(g, u?.username, h => (
       h.target === u?.username
@@ -1565,6 +1586,8 @@ function hackerView(g, u) {
       available: !revealed,
       current: boxes.forCursor === (mem?.index ?? 0),
       hackStatus: boxes.hackStatus || null,
+      hackReason: boxes.hackReason || null,
+      hackReasonMessage: boxes.hackReasonMessage || null,
       hackId: boxes.hackId || null,
       options: boxes.boxes.map((box, index) => (revealed
         ? { id: index, kind: box.kind, base: box.base || 0, multiplier: box.multiplier || 0, credits: box.credits || 0 }
@@ -2248,7 +2271,9 @@ app.get('/api/games/:code', route(async (req, res) => {
   await locked('game:' + code, async () => {
     const g = await db.get('games', code);
     if (!g || !g.members[req.user.username]) fail('Game not found.', 404);
+    const presenceUpdated = isHackerRoom(g) ? touchMemberPresence(g, req.user.username) : false;
     await tick(g);
+    if (presenceUpdated) await db.set('games', code, g);
     res.json(view(g, req.user));
   });
 }));
@@ -2351,6 +2376,7 @@ app.post('/api/games/:code/answer', route(async (req, res) => {
     }
 
     m.answered[playerIndex] = choice;
+    if (hackerRoom) touchMemberPresence(g, m.username, currentTime);
     g.lastAnswer = currentTime;
     const hackerShuffled = hackerRoom ? getHackerShuffledQuestion(g, m, playerIndex, currentQ) : null;
     const correctChoice = hackerShuffled ? hackerShuffled.correctChoice : currentQ[2];
@@ -2463,6 +2489,8 @@ app.post('/api/games/:code/next', route(async (req, res) => {
     }
 
     if (hackerRoom) {
+      touchMemberPresence(g, m.username, currentTime);
+      settleHacks(g, currentTime);
       if (m.hackerBoxes && m.hackerBoxes.forCursor === playerIndex &&
         (m.hackerBoxes.selected === null || m.hackerBoxes.selected === undefined)) {
         fail('Choose one mystery box before continuing.', 400);
@@ -2514,6 +2542,7 @@ app.post('/api/games/:code/next', route(async (req, res) => {
 function loadHackerRoom(g, username) {
   if (!g || !g.members[username]) fail('Game not found.', 404);
   if (!isHackerRoom(g)) fail('This action is only available in the Hacker theme.', 400);
+  touchMemberPresence(g, username);
   return g.members[username];
 }
 
@@ -2604,6 +2633,21 @@ app.post('/api/games/:code/hacker/select-box', route(async (req, res) => {
 
     const outcome = boxes.boxes[boxIndex];
     const stamp = now();
+    touchMemberPresence(g, m.username, stamp);
+    settleHacks(g, stamp);
+
+    // Self-healing: if this hacker already has an active pending hack attempt,
+    // never error or open a second one — resume the same pending hack cleanly.
+    const existingPending = findMyHack(g, m.username, h => h.attacker === m.username && h.state === 'pending');
+    if (existingPending) {
+      boxes.selected = boxIndex;
+      boxes.resolvedAt = stamp;
+      boxes.hackStatus = 'resumed';
+      boxes.hackId = existingPending.id;
+      await db.set('games', code, g);
+      return res.json(view(g, req.user));
+    }
+
     boxes.selected = boxIndex;
     boxes.resolvedAt = stamp;
 
@@ -2645,10 +2689,16 @@ app.post('/api/games/:code/hacker/select-box', route(async (req, res) => {
         at: stamp
       });
     } else {
-      const target = pickHackTarget(g, m.username);
+      const diag = diagnoseHackTarget(g, m.username, undefined, { nowMs: stamp });
+      const target = diag.target;
       if (!target || !hasSelectedPassword(target)) {
+        const reason = diag.reason || 'none_have_passwords';
+        const message = diag.message || 'No connected players have locked a password yet.';
         boxes.hackStatus = 'no_target';
-        g.hacker.transactions.push({ id: txId, type: 'box_hack_no_target', username: m.username, at: stamp });
+        boxes.hackReason = reason;
+        boxes.hackReasonMessage = message;
+        logStructured('warn', 'hacker_hack_fizzled', { code, attacker: m.username, reason, message });
+        g.hacker.transactions.push({ id: txId, type: 'box_hack_no_target', username: m.username, reason, at: stamp });
       } else {
         const options = buildHackOptions(target.secret);
         const challenge = generateDefenseChallenge();
@@ -2790,6 +2840,7 @@ app.post('/api/games/:code/leave', route(async (req, res) => {
   await locked('game:' + code, async () => {
     const g = await db.get('games', code);
     if (g?.members[req.user.username]) {
+      g.members[req.user.username].disconnected = true;
       delete g.members[req.user.username];
       if (isHackerRoom(g)) {
         settleHacks(g, now());

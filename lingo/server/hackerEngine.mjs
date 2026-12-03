@@ -42,20 +42,30 @@ export const BOX_COUNT = 3;
 
 /**
  * Authoritative weighted mystery-box odds (kept in one constant for easy tuning).
- * Highest multiplier present in BOX_MULTIPLIERS is x4 ("quadruple").
+ * Sum = 100%.
  */
 export const MYSTERY_BOX_ODDS = Object.freeze({
-  nothing: 0.10,   // 10% -> NOTHING (+0 CR)
-  quadruple: 0.20, // 20% -> highest multiplier (x4 QUADRUPLE)
+  nothing: 0.05,   // 5%  -> NOTHING (+0 CR)
   hack: 0.30,      // 30% -> HACK
-  double: 0.40,    // remaining 40% -> DOUBLE (x2) and credit rewards
+  quadruple: 0.15, // 15% -> QUADRUPLE (x4)
+  plus10: 0.14,    // 14% -> +10 CR
+  plus30: 0.10,    // 10% -> +30 CR
+  plus50: 0.08,    // 8%  -> +50 CR
+  plus100: 0.04,   // 4%  -> +100 CR
+  double: 0.08,    // 8%  -> DOUBLE (x2)
+  triple: 0.06,    // 6%  -> TRIPLE (x3)
 });
 
 export const OUTCOME_TABLE = Object.freeze([
   Object.freeze({ kind: 'nothing', base: 0, multiplier: 0, credits: 0 }),
-  Object.freeze({ kind: 'credits', base: 100, multiplier: 4, credits: 400 }),
   Object.freeze({ kind: 'hack' }),
+  Object.freeze({ kind: 'credits', base: 100, multiplier: 4, credits: 400 }),
+  Object.freeze({ kind: 'credits', base: 10, multiplier: 1, credits: 10 }),
+  Object.freeze({ kind: 'credits', base: 30, multiplier: 1, credits: 30 }),
+  Object.freeze({ kind: 'credits', base: 50, multiplier: 1, credits: 50 }),
+  Object.freeze({ kind: 'credits', base: 100, multiplier: 1, credits: 100 }),
   Object.freeze({ kind: 'credits', base: 30, multiplier: 2, credits: 60 }),
+  Object.freeze({ kind: 'credits', base: 50, multiplier: 3, credits: 150 }),
 ]);
 
 export function outcomeProbability() {
@@ -64,26 +74,27 @@ export function outcomeProbability() {
 
 /** One independent, weighted outcome draw using MYSTERY_BOX_ODDS. */
 export function drawOutcome(rng = secureInt, odds = MYSTERY_BOX_ODDS) {
-  const wNothing = Math.max(0, Number(odds?.nothing) || 0);
-  const wQuad = Math.max(0, Number(odds?.quadruple) || 0);
-  const wHack = Math.max(0, Number(odds?.hack) || 0);
-  const wDouble = Math.max(0, Number(odds?.double) || 0);
-  const total = wNothing + wQuad + wHack + wDouble || 1;
-  const SCALE = 10000;
+  const entries = [
+    ['nothing', () => ({ kind: 'nothing', base: 0, multiplier: 0, credits: 0 })],
+    ['hack', () => ({ kind: 'hack' })],
+    ['quadruple', () => ({ kind: 'credits', base: 100, multiplier: 4, credits: 400 })],
+    ['plus10', () => ({ kind: 'credits', base: 10, multiplier: 1, credits: 10 })],
+    ['plus30', () => ({ kind: 'credits', base: 30, multiplier: 1, credits: 30 })],
+    ['plus50', () => ({ kind: 'credits', base: 50, multiplier: 1, credits: 50 })],
+    ['plus100', () => ({ kind: 'credits', base: 100, multiplier: 1, credits: 100 })],
+    ['double', () => ({ kind: 'credits', base: 30, multiplier: 2, credits: 60 })],
+    ['triple', () => ({ kind: 'credits', base: 50, multiplier: 3, credits: 150 })],
+  ];
+  const total = entries.reduce((sum, [k]) => sum + Math.max(0, Number(odds?.[k]) || 0), 0) || 1;
+  const SCALE = 100000;
   const roll = (rng(SCALE) / SCALE) * total;
 
-  if (roll < wNothing) {
-    return { kind: 'nothing', base: 0, multiplier: 0, credits: 0 };
+  let acc = 0;
+  for (const [key, build] of entries) {
+    acc += Math.max(0, Number(odds?.[key]) || 0);
+    if (roll < acc) return build();
   }
-  if (roll < wNothing + wQuad) {
-    const base = BOX_BASES[rng(BOX_BASES.length)];
-    return { kind: 'credits', base, multiplier: 4, credits: base * 4 };
-  }
-  if (roll < wNothing + wQuad + wHack) {
-    return { kind: 'hack' };
-  }
-  const base = BOX_BASES[rng(BOX_BASES.length)];
-  return { kind: 'credits', base, multiplier: 2, credits: base * 2 };
+  return { kind: 'credits', base: 10, multiplier: 1, credits: 10 };
 }
 
 /** Three independently drawn boxes. */
@@ -222,58 +233,65 @@ export function buildHackOptions(targetSecret, rng = secureInt) {
 export const HACK_TRANSFER_RATE = 0.9;
 export const TARGET_INTRUSION_MS = 15000;
 export const HACK_WINDOW_MS = TARGET_INTRUSION_MS;
+export const TARGET_PRESENCE_TTL_MS = 35000;
+export const STALE_PENDING_HACK_MS = 180000;
 
 export function hackTransferAmount(targetBalance) {
   const balance = Math.max(0, Math.floor(Number(targetBalance) || 0));
   return Math.floor(balance * HACK_TRANSFER_RATE);
 }
 
-/**
- * Picks a random eligible target, avoiding the attacker, spectators,
- * disconnected members, anyone with 0 credits, and anyone already under an
- * active pending hack attempt. Recently targeted players are deprioritised.
- */
-export function pickHackTarget(g, attackerUsername, rng = secureInt) {
-  const members = Object.values(g?.members || {});
-  const pendingTargets = new Set(
-    Object.values(g?.hacker?.hacks || {})
-      .filter(h => h && h.state === 'pending')
-      .map(h => h.target)
-  );
-  const history = Array.isArray(g?.hacker?.targetHistory) ? g.hacker.targetHistory : [];
+function isMemberConnected(m, nowMs) {
+  if (!m || m.disconnected === true) return false;
+  if (Number.isFinite(m.lastSeenAt)) {
+    return (nowMs - m.lastSeenAt) <= TARGET_PRESENCE_TTL_MS;
+  }
+  return true;
+}
 
-  const eligible = members.filter(m => (
+/**
+ * Evaluates target eligibility and either selects a target uniformly at random
+ * or returns the specific fizzle reason.
+ *
+ * A target is eligible iff:
+ * - different player in the same room (not spectator)
+ * - currently connected (presence within ~35s, not disconnected)
+ * - password chosen
+ * - credits > 0
+ *
+ * No cooldown, no per-pair limit, and no exclusion for targets already under an attempt.
+ */
+export function diagnoseHackTarget(g, attackerUsername, rng = secureInt, { nowMs = Date.now() } = {}) {
+  const members = Object.values(g?.members || {});
+  const otherPlayers = members.filter(m => (
     m
     && m.username !== attackerUsername
     && (m.role || 'player') !== 'spectator'
-    && m.disconnected !== true
-    && !pendingTargets.has(m.username)
-    && m.passwordSelected !== false
-    && Math.floor(Number(m.credits) || 0) > 0
   ));
-  if (eligible.length === 0) return null;
-
-  const lastSeenAt = new Map();
-  history.forEach((entry, idx) => {
-    if (entry && typeof entry.username === 'string') lastSeenAt.set(entry.username, idx);
-  });
-
-  const neverTargeted = eligible.filter(m => !lastSeenAt.has(m.username));
-  if (neverTargeted.length > 0) return securePick(neverTargeted, rng);
-
-  // Everything has been hit at least once: prefer the least recent victim.
-  let best = [];
-  let bestScore = Infinity;
-  for (const m of eligible) {
-    const score = lastSeenAt.get(m.username) ?? -1;
-    if (score < bestScore) {
-      bestScore = score;
-      best = [m];
-    } else if (score === bestScore) {
-      best.push(m);
-    }
+  if (otherPlayers.length === 0) {
+    return { target: null, reason: 'no_other_players', message: 'No other players are in this room.' };
   }
-  return securePick(best, rng);
+
+  const connected = otherPlayers.filter(m => isMemberConnected(m, nowMs));
+  if (connected.length === 0) {
+    return { target: null, reason: 'none_connected', message: 'No other players are currently connected.' };
+  }
+
+  const withPassword = connected.filter(m => m.passwordSelected !== false);
+  if (withPassword.length === 0) {
+    return { target: null, reason: 'none_have_passwords', message: 'No connected players have locked a password yet.' };
+  }
+
+  const eligible = withPassword.filter(m => Math.floor(Number(m.credits) || 0) > 0);
+  if (eligible.length === 0) {
+    return { target: null, reason: 'all_zero_credits', message: 'All eligible targets currently have 0 credits.' };
+  }
+
+  return { target: securePick(eligible, rng), reason: null, message: null };
+}
+
+export function pickHackTarget(g, attackerUsername, rng = secureInt, opts = {}) {
+  return diagnoseHackTarget(g, attackerUsername, rng, opts).target;
 }
 
 export function recordTargetHistory(g, targetUsername, maxEntries = 40) {
@@ -448,14 +466,21 @@ export function resolveHack(g, hack, ts = Date.now(), { expire = false } = {}) {
 export function settleHacks(g, ts = Date.now()) {
   if (!g || g.theme !== THEME_HACKER || !g.hacker?.hacks) return false;
   let changed = false;
-  for (const hack of Object.values(g.hacker.hacks)) {
-    if (!hack) continue;
+  const ordered = Object.values(g.hacker.hacks)
+    .filter(Boolean)
+    .sort((a, b) => (a.guessedAt || a.createdAt || 0) - (b.guessedAt || b.createdAt || 0) || String(a.id).localeCompare(String(b.id)));
+
+  for (const hack of ordered) {
     if (hack.state === 'pending' && hack.guess != null) {
       if (resolveHack(g, hack, ts)) changed = true;
     } else if (hack.state === 'pending') {
       const attacker = g.members?.[hack.attacker];
       const target = g.members?.[hack.target];
-      if (!attacker || !target || attacker.disconnected === true || target.disconnected === true) {
+      const attackerStale = !attacker
+        || attacker.disconnected === true
+        || (Number.isFinite(attacker.lastSeenAt) && (ts - attacker.lastSeenAt) > STALE_PENDING_HACK_MS);
+      const targetMissing = !target || target.disconnected === true;
+      if (attackerStale || targetMissing) {
         if (resolveHack(g, hack, ts, { expire: true })) changed = true;
       }
     }

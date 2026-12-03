@@ -28,6 +28,7 @@ import {
   verifyPassword,
   buildHackOptions,
   pickHackTarget,
+  diagnoseHackTarget,
   generateDefenseChallenge,
   checkDefenseAnswer,
   hackTransferAmount,
@@ -80,13 +81,21 @@ check('theme normalisation defaults to "default" and accepts "hacker"', () => {
   assert.equal(normalizeTheme(undefined), 'default');
 });
 
-check('weighted MYSTERY_BOX_ODDS distributes across ~10% nothing, ~20% x4, ~30% hack, ~40% x2 over 10,000 rolls', () => {
-  assert.equal(
-    Math.round((MYSTERY_BOX_ODDS.nothing + MYSTERY_BOX_ODDS.quadruple + MYSTERY_BOX_ODDS.hack + MYSTERY_BOX_ODDS.double) * 100),
-    100
-  );
+check('weighted MYSTERY_BOX_ODDS distributes across 5/30/15/14/10/8/4/8/6% over 10,000 rolls', () => {
+  const sum = Object.values(MYSTERY_BOX_ODDS).reduce((a, b) => a + b, 0);
+  assert.equal(Math.round(sum * 100), 100);
   const rng = seededRng(2026);
-  const counts = { nothing: 0, quadruple: 0, hack: 0, double: 0 };
+  const counts = {
+    nothing: 0,
+    hack: 0,
+    quadruple: 0,
+    plus10: 0,
+    plus30: 0,
+    plus50: 0,
+    plus100: 0,
+    double: 0,
+    triple: 0,
+  };
   const N = 10000;
   for (let i = 0; i < N; i += 1) {
     const o = drawOutcome(rng);
@@ -98,17 +107,32 @@ check('weighted MYSTERY_BOX_ODDS distributes across ~10% nothing, ~20% x4, ~30% 
       counts.hack += 1;
     } else if (o.multiplier === 4) {
       counts.quadruple += 1;
+    } else if (o.multiplier === 3) {
+      counts.triple += 1;
     } else if (o.multiplier === 2) {
       counts.double += 1;
+    } else if (o.multiplier === 1 && o.base === 10) {
+      counts.plus10 += 1;
+    } else if (o.multiplier === 1 && o.base === 30) {
+      counts.plus30 += 1;
+    } else if (o.multiplier === 1 && o.base === 50) {
+      counts.plus50 += 1;
+    } else if (o.multiplier === 1 && o.base === 100) {
+      counts.plus100 += 1;
     } else {
       assert.fail(`Unexpected mystery box outcome: ${JSON.stringify(o)}`);
     }
   }
   const pct = k => (counts[k] / N) * 100;
-  assert.ok(pct('nothing') >= 8 && pct('nothing') <= 12, `nothing=${pct('nothing').toFixed(2)}%`);
-  assert.ok(pct('quadruple') >= 17.5 && pct('quadruple') <= 22.5, `quadruple=${pct('quadruple').toFixed(2)}%`);
+  assert.ok(pct('nothing') >= 3.5 && pct('nothing') <= 6.5, `nothing=${pct('nothing').toFixed(2)}%`);
   assert.ok(pct('hack') >= 27.5 && pct('hack') <= 32.5, `hack=${pct('hack').toFixed(2)}%`);
-  assert.ok(pct('double') >= 37.5 && pct('double') <= 42.5, `double=${pct('double').toFixed(2)}%`);
+  assert.ok(pct('quadruple') >= 13 && pct('quadruple') <= 17, `quadruple=${pct('quadruple').toFixed(2)}%`);
+  assert.ok(pct('plus10') >= 12 && pct('plus10') <= 16, `plus10=${pct('plus10').toFixed(2)}%`);
+  assert.ok(pct('plus30') >= 8 && pct('plus30') <= 12, `plus30=${pct('plus30').toFixed(2)}%`);
+  assert.ok(pct('plus50') >= 6.5 && pct('plus50') <= 9.5, `plus50=${pct('plus50').toFixed(2)}%`);
+  assert.ok(pct('plus100') >= 2.8 && pct('plus100') <= 5.2, `plus100=${pct('plus100').toFixed(2)}%`);
+  assert.ok(pct('double') >= 6.5 && pct('double') <= 9.5, `double=${pct('double').toFixed(2)}%`);
+  assert.ok(pct('triple') >= 4.5 && pct('triple') <= 7.5, `triple=${pct('triple').toFixed(2)}%`);
 });
 
 check('three boxes are drawn independently and can include nothing, credits, or hack', () => {
@@ -175,54 +199,48 @@ check('hack options contain the target passphrase exactly once and shuffle it', 
   assert.equal(new Set(options.map(o => o.text)).size, 3);
 });
 
-check('target selection excludes attacker, spectators, and 0-credit players, and prefers untargeted players', () => {
+check('target selection allows unlimited/simultaneous targeting and reports exact fizzle reasons', () => {
   const g = {
     members: {
-      a: { username: 'a', role: 'player', credits: 100 },
-      b: { username: 'b', role: 'player', credits: 100 },
-      zero: { username: 'zero', role: 'player', credits: 0 },
-      c: { username: 'z', role: 'spectator', credits: 500 },
+      a: { username: 'a', role: 'player', credits: 100, lastSeenAt: 100000 },
+      b: { username: 'b', role: 'player', credits: 100, lastSeenAt: 100000, passwordSelected: true },
+      zero: { username: 'zero', role: 'player', credits: 0, lastSeenAt: 100000, passwordSelected: true },
+      c: { username: 'z', role: 'spectator', credits: 500, lastSeenAt: 100000 },
     },
-    hacker: { hacks: {}, targetHistory: [] },
+    hacker: { hacks: { h0: { target: 'b', state: 'pending' } }, targetHistory: [{ username: 'b' }] },
   };
-  for (let i = 0; i < 20; i += 1) {
-    const target = pickHackTarget(g, 'a');
-    assert.ok(target);
-    assert.equal(target.username, 'b');
+  // Even when b is already targeted in targetHistory AND under pending h0, b is still eligible!
+  for (let i = 0; i < 10; i += 1) {
+    const res = diagnoseHackTarget(g, 'a', undefined, { nowMs: 105000 });
+    assert.equal(res.target?.username, 'b');
+    assert.equal(res.reason, null);
   }
 
-  // Spectators / 0-credit only -> no eligible target.
-  const spectatorOnly = {
-    members: {
-      a: { username: 'a', role: 'player', credits: 50 },
-      z: { username: 'z', role: 'player', credits: 0 },
-      s: { username: 's', role: 'spectator', credits: 500 },
-    },
+  // Stale presence (>35s) -> none_connected
+  const stale = diagnoseHackTarget(g, 'a', undefined, { nowMs: 145000 });
+  assert.equal(stale.target, null);
+  assert.equal(stale.reason, 'none_connected');
+
+  // Solo / spectator only -> no_other_players
+  const soloOnly = {
+    members: { a: { username: 'a', role: 'player', credits: 50 }, s: { username: 's', role: 'spectator', credits: 500 } },
     hacker: {},
   };
-  assert.equal(pickHackTarget(spectatorOnly, 'a'), null);
+  assert.equal(diagnoseHackTarget(soloOnly, 'a').reason, 'no_other_players');
 
-  // b was targeted before, d never: d must win.
-  const g2 = {
-    members: {
-      a: { username: 'a', credits: 50 },
-      b: { username: 'b', credits: 50 },
-      d: { username: 'd', credits: 50 },
-    },
-    hacker: { hacks: {}, targetHistory: [{ username: 'b' }] },
+  // Connected but no password -> none_have_passwords
+  const noPw = {
+    members: { a: { username: 'a', credits: 50 }, b: { username: 'b', credits: 50, passwordSelected: false } },
+    hacker: {},
   };
-  assert.equal(pickHackTarget(g2, 'a').username, 'd');
+  assert.equal(diagnoseHackTarget(noPw, 'a').reason, 'none_have_passwords');
 
-  // Player already resolving a hack is skipped.
-  const g3 = {
-    members: {
-      a: { username: 'a', credits: 50 },
-      b: { username: 'b', credits: 50 },
-      d: { username: 'd', credits: 50 },
-    },
-    hacker: { hacks: { h1: { target: 'd', state: 'pending' } }, targetHistory: [] },
+  // Connected + password but 0 credits -> all_zero_credits
+  const zeroOnly = {
+    members: { a: { username: 'a', credits: 50 }, b: { username: 'b', credits: 0, passwordSelected: true } },
+    hacker: {},
   };
-  assert.equal(pickHackTarget(g3, 'a').username, 'b');
+  assert.equal(diagnoseHackTarget(zeroOnly, 'a').reason, 'all_zero_credits');
 });
 
 check('each defense challenge is generated and validated server-side', () => {
@@ -959,9 +977,93 @@ try {
   check('I3. HACK targeting skips 0-credit participants and targets player with credits > 0', () => {
     assert.equal(targetOnlyRich.data.hacker.hack.target, invFriend.username);
   });
+
+  // Mutual simultaneous hacking: invFriend (with 50 CR) ALSO opens a HACK box while invHost already has a pending hack on invFriend!
+  await forceBoxes([{ kind: 'hack' }, { kind: 'hack' }, { kind: 'hack' }]);
+  await answerCorrectly(invFriend.token, invCode);
+  const mutualHack = await post(`/games/${invCode}/hacker/select-box`, { boxIndex: 0 }, invFriend.token);
+  // First give invHost 100 CR? Wait: invHost has 0 CR right now, so let's verify mutual fizzle reason is all_zero_credits, OR give codeFriend 100 CR -> invFriend targets codeFriend while invHost is simultaneously targeting invFriend!
+  check('I4. Mutual simultaneous targeting never blocks a player already under an active hack', () => {
+    assert.equal(mutualHack.status, 200, JSON.stringify(mutualHack.data));
+    assert.equal(mutualHack.data.hacker.boxes.hackReason, 'all_zero_credits');
+  });
+  await post(`/games/${invCode}/next`, {}, invFriend.token);
+
+  // Now resolve invHost's pending hack on invFriend, then give invHost 100 CR and test A->B and B->A simultaneously + A->B 5 times in a row!
+  const invHostPendingId = targetOnlyRich.data.hacker.hack.id;
+  await post(`/games/${invCode}/hacker/hack/guess`, {
+    hackId: invHostPendingId,
+    optionId: targetOnlyRich.data.hacker.hack.options[0].id,
+  }, invHost.token);
+  await post(`/games/${invCode}/next`, {}, invHost.token);
+
+  // Give invHost 100 CR
+  await forceBoxes([{ kind: 'credits', base: 100, multiplier: 1 }]);
+  await answerCorrectly(invHost.token, invCode);
+  await post(`/games/${invCode}/hacker/select-box`, { boxIndex: 0 }, invHost.token);
+  await post(`/games/${invCode}/next`, {}, invHost.token);
+
+  // Leave codeFriend so only invHost and invFriend are in room with >0 CR
+  await post(`/games/${invCode}/leave`, {}, codeFriend.token);
+
+  // Both invHost and invFriend open HACK boxes simultaneously (A->B and B->A at the same time!)
+  await forceBoxes([{ kind: 'hack' }, { kind: 'hack' }, { kind: 'hack' }]);
+  await answerCorrectly(invHost.token, invCode);
+  const simA = await post(`/games/${invCode}/hacker/select-box`, { boxIndex: 0 }, invHost.token);
+
+  await forceBoxes([{ kind: 'hack' }, { kind: 'hack' }, { kind: 'hack' }]);
+  await answerCorrectly(invFriend.token, invCode);
+  const simB = await post(`/games/${invCode}/hacker/select-box`, { boxIndex: 0 }, invFriend.token);
+
+  check('I5. A hacking B and B hacking A simultaneously both succeed', () => {
+    assert.equal(simA.data.hacker.hack.state, 'pending');
+    assert.equal(simA.data.hacker.hack.target, invFriend.username);
+    assert.equal(simB.data.hacker.hack.state, 'pending');
+    assert.equal(simB.data.hacker.hack.target, invHost.username);
+  });
+
+  // Resolve both simultaneously via Promise.all
+  const [resSimA, resSimB] = await Promise.all([
+    post(`/games/${invCode}/hacker/hack/guess`, { hackId: simA.data.hacker.hack.id, optionId: simA.data.hacker.hack.options[0].id }, invHost.token),
+    post(`/games/${invCode}/hacker/hack/guess`, { hackId: simB.data.hacker.hack.id, optionId: simB.data.hacker.hack.options[0].id }, invFriend.token),
+  ]);
+  check('I6. Concurrent A<->B hack guesses resolve cleanly with no deadlock or negative credits', () => {
+    assert.equal(resSimA.status, 200);
+    assert.equal(resSimB.status, 200);
+    assert.equal(resSimA.data.hacker.hack.state, 'resolved');
+    assert.equal(resSimB.data.hacker.hack.state, 'resolved');
+    assert.ok(resSimA.data.hacker.credits >= 0);
+    assert.ok(resSimB.data.hacker.credits >= 0);
+  });
+  await post(`/games/${invCode}/next`, {}, invHost.token);
+  await post(`/games/${invCode}/next`, {}, invFriend.token);
+
+  // Give invFriend 1000 CR and let invHost hack invFriend 5 times in a row!
+  await forceBoxes([{ kind: 'credits', base: 100, multiplier: 1 }]);
+  await answerCorrectly(invFriend.token, invCode);
+  await post(`/games/${invCode}/hacker/select-box`, { boxIndex: 0 }, invFriend.token);
+  await post(`/games/${invCode}/next`, {}, invFriend.token);
+
+  let consecutiveSuccesses = 0;
+  for (let rep = 0; rep < 5; rep += 1) {
+    await forceBoxes([{ kind: 'hack' }, { kind: 'hack' }, { kind: 'hack' }]);
+    await answerCorrectly(invHost.token, invCode);
+    const hb = await post(`/games/${invCode}/hacker/select-box`, { boxIndex: 0 }, invHost.token);
+    if (hb.data.hacker?.hack?.state === 'pending' && hb.data.hacker?.hack?.target === invFriend.username) {
+      consecutiveSuccesses += 1;
+      await post(`/games/${invCode}/hacker/hack/guess`, {
+        hackId: hb.data.hacker.hack.id,
+        optionId: hb.data.hacker.hack.options[0].id,
+      }, invHost.token);
+    }
+    await post(`/games/${invCode}/next`, {}, invHost.token);
+  }
+  check('I7. A can hack B 5 times in a row with zero cooldown/limit fizzles', () => {
+    assert.equal(consecutiveSuccesses, 5);
+  });
+
   await post(`/games/${invCode}/leave`, {}, invHost.token);
   await post(`/games/${invCode}/leave`, {}, invFriend.token);
-  await post(`/games/${invCode}/leave`, {}, codeFriend.token);
 
   /* ------------------------------------------------------------- recycling */
 

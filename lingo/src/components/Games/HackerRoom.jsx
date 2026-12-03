@@ -758,13 +758,14 @@ function MysteryBoxPage({
     );
   }
 
-  // 3. HACK outcome with no eligible live target -> fizzled screen
+  // 3. HACK outcome with no eligible live target -> fizzled screen with exact server reason
   if (outcome?.kind === 'hack') {
+    const reasonMsg = boxes?.hackReasonMessage || 'No eligible target connected. Exploit fizzled.';
     return (
       <div className="hk-reveal-stage is-hack hk-screen-enter">
         <div className="hk-reveal-art"><HackAngrySvg /></div>
         <h1 className="hk-reveal-word">HACK</h1>
-        <p className="hk-lede">&gt; No eligible target connected. Exploit fizzled.</p>
+        <p className="hk-lede">&gt; {reasonMsg}</p>
         {game.status === 'finished' ? (
           <button type="button" className="hk-btn hk-btn-primary hk-btn-wide" onClick={onReleaseFinishHold}>
             View final ledger <ArrowRight size={16} />
@@ -778,9 +779,30 @@ function MysteryBoxPage({
     );
   }
 
-  // 4. Simplified Credit / Multiplier Reveal (Art + Short Word + Credits Added ONLY)
+  // 4. Simplified Credit / Multiplier Reveal (ONLY for genuine credit rewards > 0; never turn errors into +0 CR)
   const mult = Number(outcome?.multiplier) || 1;
   const gain = Number(boxes?.resolution?.gain ?? outcome?.credits ?? outcome?.base ?? 0);
+  if (outcome?.kind !== 'credits' || !Number.isFinite(gain) || gain <= 0) {
+    return (
+      <div className="hk-reveal-stage hk-screen-enter">
+        <div className="hk-hack-outcome is-denied">
+          <AlertTriangle size={34} />
+          <h2>REWARD ERROR</h2>
+          <p className="hk-lede">&gt; Could not verify output channel. Retry or continue to next question.</p>
+        </div>
+        {game.status === 'finished' ? (
+          <button type="button" className="hk-btn hk-btn-primary hk-btn-wide" onClick={onReleaseFinishHold}>
+            View final ledger <ArrowRight size={16} />
+          </button>
+        ) : (
+          <button type="button" className="hk-btn hk-btn-primary hk-btn-wide" disabled={busy} onClick={() => action('next')}>
+            Next question <ArrowRight size={16} />
+          </button>
+        )}
+      </div>
+    );
+  }
+
   const wordLabel = mult === 2
     ? 'DOUBLE'
     : mult === 3
@@ -1433,6 +1455,14 @@ function Play({
   if (inHackFlow) {
     return (
       <HackerPage label="HACK TERMINAL" right={hudRight}>
+        {defense && (
+          <div className="hk-intrusion-mini" role="status">
+            <ShieldAlert size={14} />
+            <span>
+              INTRUSION: -{fmtCredits(defense.stolenAmount)} CR by {defense.attackerName || defense.attacker}
+            </span>
+          </div>
+        )}
         <HackTerminalPage
           game={game}
           hacker={hacker}
@@ -1443,7 +1473,6 @@ function Play({
           onDone={() => setActiveHackId(null)}
           onReleaseFinishHold={onReleaseFinishHold}
         />
-        {defenseElement}
         {boardOpen && <LeaderboardSheet board={board} user={user} onClose={() => setBoardOpen(false)} />}
       </HackerPage>
     );

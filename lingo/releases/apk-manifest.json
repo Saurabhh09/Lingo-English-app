@@ -1,9 +1,9 @@
 {
-  "versionCode": 10,
-  "versionName": "1.0.10",
-  "downloadFilename": "lingo-v1.0.10.apk",
-  "downloadPath": "/downloads/lingo-v1.0.10.apk",
-  "sha256": "",
-  "size": 0,
-  "builtAt": ""
+  "versionCode": 12,
+  "versionName": "1.0.12",
+  "downloadFilename": "lingo-v1.0.12.apk",
+  "downloadPath": "/downloads/lingo-v1.0.12.apk",
+  "sha256": "a0f4fecce2165426aa9eea226d19393656e3fe5a28793962499a346404ddffb9",
+  "size": 11256946,
+  "builtAt": "2026-12-03T12:07:44.651Z"
 }
