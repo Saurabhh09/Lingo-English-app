@@ -92,7 +92,7 @@ for (const vp of VIEWPORTS) {
     expect(vpMeta).not.toContain('user-scalable=no');
     expect(vpMeta).not.toContain('maximum-scale=1.0');
     const faviconHref = await page.locator('link[rel="icon"]').getAttribute('href');
-    expect(faviconHref).toBe('/web-favicon.jpg');
+    expect(faviconHref).toBe('/web-favicon.png');
 
     // Demo login
     const getStarted = page.getByRole('button', { name: 'Get started' });

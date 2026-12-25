@@ -98,15 +98,16 @@ function isAllowedCorsOrigin(origin) {
   if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return true;
   return false;
 }
+const isDevViteMode = !process.env.VERCEL && process.env.NODE_ENV !== 'production' && !process.env.ISOLATED_TEST;
+const CONTENT_SECURITY_POLICY = isDevViteMode
+  ? "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://lingo-ruby-three.vercel.app ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://lingo-ruby-three.vercel.app; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), microphone=(self), payment=(), usb=()');
-  res.setHeader(
-    'Content-Security-Policy',
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://lingo-ruby-three.vercel.app; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-  );
+  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
   if (req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.VERCEL) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
@@ -4098,11 +4099,18 @@ if (shouldListen) {
   app.use((req, res, next) => {
     const segments = req.path.split('/').filter(Boolean);
     if (segments.some(seg => seg.startsWith('.'))) {
-      return res.status(404).end();
+      const isViteDep = isDevViteMode
+        && req.path.startsWith('/node_modules/.vite/')
+        && !req.path.includes('\\')
+        && !/%2e/i.test(req.path)
+        && segments.every(seg => seg !== '..' && (!seg.startsWith('.') || seg === '.vite'));
+      if (!isViteDep) {
+        return res.status(404).end();
+      }
     }
     next();
   });
-  if (process.env.NODE_ENV === 'production' || process.env.ISOLATED_TEST) {
+  if (!isDevViteMode) {
     app.use(express.static(path.join(root, 'dist'), { dotfiles: 'deny' }));
     app.get('/{*path}', (_, res) => res.sendFile(path.join(root, 'dist/index.html')));
   } else {
